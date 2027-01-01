@@ -140,6 +140,8 @@ flowchart LR
 
 - `src-web/`: the existing React + Vite + TypeScript jq Playground web app
   (port `3000`) — **untouched** by the Blood port.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): contributor setup, verification
+  commands, the full file map, and parity/hygiene rules.
 - `jq_blood/`: a strict 1:1 port of the `src-web/jq` TypeScript engine
   (not upstream C `jq`) to Blood:
 
