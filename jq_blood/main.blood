@@ -74,6 +74,8 @@ fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
             opts.tab_indent = true
         } else if a == "--stream" {
             opts.stream = true
+        } else if a == "--unlimited" {
+            opts.unlimited = true
         } else if a == "--indent" {
             if i + 1 >= args.len() {
                 fail err_syntax("--indent requires an integer argument", 0, 0)
@@ -160,29 +162,19 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             } else {
                 for i in 0..cli.files.len() {
                     let f = cli.files[i]
-                    if f == "-" {
-                        raw_input.push(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)
+                    let chunk = if f == "-" {
+                        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
                     } else {
-                        raw_input.push(std.sys.Fs.read_text(f)?)
+                        std.sys.Fs.read_text(f)?
                     }
+                    if raw_input.len() > 0 && raw_input.byte(raw_input.len() - 1) != 10 && !(cli.opts.raw_input && cli.opts.slurp) {
+                        raw_input.push("\n")
+                    }
+                    raw_input.push(chunk)
                 }
             }
         }
 
-        let res = run_jq(cli.filter, raw_input, cli.opts)
-        for i in 0..res.stderr.len() {
-            std.sys.Stdio.eprintln(res.stderr[i])
-        }
-        if res.formatted.len() > 0 || res.outputs.len() > 0 {
-            if cli.opts.join_output {
-                std.sys.Stdio.write_out(res.formatted)?
-            } else {
-                std.sys.Stdio.write_out("${res.formatted}\n")?
-            }
-        }
-        if res.error is .Some(err) {
-            std.sys.Stdio.eprintln(err)
-        }
-        res.exit_code
+        run_jq_cli_stream(cli.filter, raw_input, cli.opts)?
     }
 }

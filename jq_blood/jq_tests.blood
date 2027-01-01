@@ -254,3 +254,63 @@ test "golden regex utf8 and parity gaps" {
     assert jq_eval_compact("strflocaltime(\"%Y-%m-%d\")", "1704067200") == "\"2024-01-01\""
     assert run_jq("now", "null", default_options()).exit_code == 5
 }
+
+test "safety cap truncation exits nonzero unless unlimited" {
+    let opts = default_options()
+    opts.null_input = true
+    let r_cap = run_jq("range(0; 5001)", "", opts)
+    assert r_cap.truncated
+    assert r_cap.exit_code == 5
+    assert r_cap.error is .Some(_)
+
+    let o_unl = default_options()
+    o_unl.null_input = true
+    o_unl.unlimited = true
+    let r_unl = run_jq("range(0; 5001)", "", o_unl)
+    assert !r_unl.truncated
+    assert r_unl.exit_code == 0
+    assert r_unl.outputs.len() == 5001
+}
+
+test "fast path json string escaping and number formatting" {
+    assert jq_eval_compact(".", "\"plain ascii\"") == "\"plain ascii\""
+    assert jq_eval_compact(".", "\"a\\\"b\\\\c\\nd\\te\\u0001f\"") == "\"a\\\"b\\\\c\\nd\\te\\u0001f\""
+    assert jq_eval_compact(".", "\"caf\\u00e9\"") == "\"café\""
+    let o_ascii = default_options()
+    o_ascii.compact = true
+    o_ascii.ascii_output = true
+    assert run_jq(".", "\"café\"", o_ascii).formatted == "\"caf\\u00e9\""
+
+    assert jq_eval_compact(".", "0") == "0"
+    assert jq_eval_compact(".", "-0") == "0"
+    assert jq_eval_compact(".", "42") == "42"
+    assert jq_eval_compact(".", "-123456") == "-123456"
+    assert jq_eval_compact(".", "999999999999999") == "999999999999999"
+    assert jq_eval_compact(".", "1.5") == "1.5"
+    assert jq_eval_compact(".", "-0.25") == "-0.25"
+    assert jq_eval_compact(".a", "{\"b\":1,\"a\":2}") == "2"
+    let o_sort = default_options()
+    o_sort.compact = true
+    o_sort.sort_keys = true
+    assert run_jq(".", "{\"b\":1,\"a\":2}", o_sort).formatted == "{\"a\":2,\"b\":1}"
+}
+
+test "map select fast path edge cases and large unlimited stream" {
+    let data = "[{\"id\":1,\"active\":true,\"score\":80},{\"id\":2,\"active\":false,\"score\":90},{\"id\":3,\"active\":true,\"score\":50},{\"id\":4},null]"
+    assert jq_eval_compact("map(select(.active and .score > 50))", data) == "[{\"id\":1,\"active\":true,\"score\":80}]"
+    assert jq_eval_compact("map(select(.score >= 80 or .id == 4))", data) == "[{\"id\":1,\"active\":true,\"score\":80},{\"id\":2,\"active\":false,\"score\":90},{\"id\":4}]"
+    assert jq_eval_compact("map(select(.id != 1 and .id < 4))", data) == "[{\"id\":2,\"active\":false,\"score\":90},{\"id\":3,\"active\":true,\"score\":50},null]"
+    assert jq_eval_compact("map(select(.id <= 2))", "[{\"id\":1},{\"id\":2},{\"id\":3}]") == "[{\"id\":1},{\"id\":2}]"
+    assert run_jq("map(select(.active and .score > 50))", "[{\"id\":1,\"active\":true,\"score\":80},5]", default_options()).exit_code == 5
+    assert run_jq(".[] | .id", "[{\"id\":1},5]", default_options()).exit_code == 5
+    assert jq_eval_compact(".[] | .id", "[{\"id\":1},{\"id\":2},{\"id\":4},null]") == "1\n2\n4\nnull"
+
+    let o_big = default_options()
+    o_big.null_input = true
+    o_big.unlimited = true
+    let r_big = run_jq("range(0; 10000)", "", o_big)
+    assert !r_big.truncated
+    assert r_big.exit_code == 0
+    assert r_big.outputs.len() == 10000
+}
+

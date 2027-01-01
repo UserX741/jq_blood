@@ -5,6 +5,64 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang lld
-      - run: curl -fsSL https://blood-lang.org/install.sh | sh
-      - run: export PATH="$HOME/.blood/bin:$PATH" && env -C jq_blood blood check && env -C jq_blood blood test --engine vm && env -C jq_blood blood build
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld time
+          curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64 -o /usr/local/bin/jq
+          chmod +x /usr/local/bin/jq
+          jq --version
+          curl -fsSL https://blood-lang.org/install.sh | sh
+      - name: Check, test (VM), and lint
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          env -C jq_blood blood check
+          env -C jq_blood blood test --engine vm
+          env -C jq_blood blood lint
+      - name: Build native release binary
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p jq_blood/target
+          env -C jq_blood blood build --release -o target/jq_blood
+          ls -la jq_blood/target/jq_blood
+          SZ=$(stat -c '%s' jq_blood/target/jq_blood)
+          echo "jq_blood binary size: ${SZ} bytes ($((SZ / 1024)) KB)"
+          test -x jq_blood/target/jq_blood
+      - name: Benchmark jq_blood vs jq-1.7.1 (5–6 MB JSON)
+        run: |
+          python3 - <<'PY'
+          import json
+          data = [
+              {"id": i, "name": f"item_{i}", "active": (i % 2 == 0), "score": (i * 37) % 100}
+              for i in range(100000)
+          ]
+          with open("/tmp/jq_bench.json", "w") as f:
+              json.dump(data, f, separators=(",", ":"))
+          PY
+          ls -lh /tmp/jq_bench.json
+          for entry in 'dot:.' 'ids:.[] | .id' 'filter:map(select(.active and .score > 50))'; do
+            name="${entry%%:*}"
+            filt="${entry#*:}"
+            echo "=== ${name}: ${filt} ==="
+            /usr/bin/time -v jq -c "$filt" /tmp/jq_bench.json > "/tmp/jq_${name}.out" 2> "/tmp/jq_${name}.time"
+            jq_ec=$?
+            /usr/bin/time -v ./jq_blood/target/jq_blood --unlimited -c "$filt" /tmp/jq_bench.json > "/tmp/bl_${name}.out" 2> "/tmp/bl_${name}.time"
+            bl_ec=$?
+            echo "jq-1.7.1 exit=${jq_ec} sha256=$(sha256sum /tmp/jq_${name}.out | awk '{print $1}')"
+            grep -E 'Elapsed|Maximum resident' "/tmp/jq_${name}.time" || true
+            echo "jq_blood exit=${bl_ec} sha256=$(sha256sum /tmp/bl_${name}.out | awk '{print $1}')"
+            grep -E 'Elapsed|Maximum resident' "/tmp/bl_${name}.time" || true
+          done
+      - name: Verify multi-file separation and truncation exit code
+        run: |
+          printf '1' > /tmp/a.json
+          printf '2' > /tmp/b.json
+          OUT=$(./jq_blood/target/jq_blood -c '.' /tmp/a.json /tmp/b.json)
+          test "$OUT" = "$(printf '1\n2')"
+          set +e
+          ./jq_blood/target/jq_blood -n 'range(0; 5001)' > /dev/null 2> /tmp/trunc.err
+          TR_EC=$?
+          set -e
+          echo "truncation_exit=${TR_EC} stderr=$(cat /tmp/trunc.err)"
+          test "$TR_EC" -ne 0

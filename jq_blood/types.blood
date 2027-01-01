@@ -259,6 +259,7 @@ pub struct Options {
     pub tab_indent: bool,
     pub indent: u64,
     pub stream: bool,
+    pub unlimited: bool,
     pub args: Map<str, str>,
     pub arg_json: Map<str, Value>,
 }
@@ -278,6 +279,7 @@ pub fn default_options() -> Options {
         tab_indent: false,
         indent: 2,
         stream: false,
+        unlimited: false,
         args: Map.new(),
         arg_json: Map.new(),
     }

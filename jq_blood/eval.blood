@@ -495,12 +495,26 @@ fn value_to_path(v: Value) -> Vec<PathSeg> fails { JqErr } {
     out
 }
 
-pub fn eval_filter(prog: Program, input: Value, initial_vars: Map<str, Value>) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
+pub fn eval_filter_with_caps(
+    prog: Program,
+    input: Value,
+    initial_vars: Map<str, Value>,
+    unlimited: bool,
+) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
     let ctx = make_eval_ctx()
+    if unlimited {
+        ctx.max_steps = 1000000000000
+        ctx.max_outputs = 1000000000000
+        ctx.max_depth = 10000
+    }
     let env = Env { vars: clone_vars(initial_vars), defs: Map.new() }
     let out: Vec<Value> = Vec.new()
     eval_node(prog, prog.root, input, env, mut ctx, mut out)?
     (out, ctx.stderr, ctx.truncated)
+}
+
+pub fn eval_filter(prog: Program, input: Value, initial_vars: Map<str, Value>) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
+    eval_filter_with_caps(prog, input, initial_vars, false)?
 }
 
 fn eval_node(
@@ -547,6 +561,22 @@ fn eval_node(
             push_out(mut ctx, mut out, .Str(jq_format(name, input)?))
         },
         .Field { expr, name, optional } => {
+            if prog.nodes[expr] is .Identity {
+                match input {
+                    .Null => push_out(mut ctx, mut out, .Null),
+                    .Obj(m) => {
+                        if m.get_view_str(name) is .Some(fv) {
+                            push_out(mut ctx, mut out, value_clone(fv))
+                        } else {
+                            push_out(mut ctx, mut out, .Null)
+                        }
+                    },
+                    _ => if !optional {
+                        fail err_runtime("Cannot index ${jq_type(input)} with string \"$name\"")
+                    },
+                }
+                return
+            }
             try {
                 let targets = eval_collect(prog, expr, input, env, mut ctx)?
                 for i in 0..targets.len() {
@@ -554,8 +584,11 @@ fn eval_node(
                     match t {
                         .Null => push_out(mut ctx, mut out, .Null),
                         .Obj(m) => {
-                            let fv = m.get(name) catch { NotFound {} => .Null }
-                            push_out(mut ctx, mut out, fv)
+                            if m.get_view_str(name) is .Some(fv) {
+                                push_out(mut ctx, mut out, value_clone(fv))
+                            } else {
+                                push_out(mut ctx, mut out, .Null)
+                            }
                         },
                         _ => if !optional {
                             fail err_runtime("Cannot index ${jq_type(t)} with string \"$name\"")
@@ -634,6 +667,27 @@ fn eval_node(
             }
         },
         .Iterate { expr, optional } => {
+            if prog.nodes[expr] is .Identity {
+                match input {
+                    .Arr(xs) => {
+                        for j in 0..xs.len() {
+                            push_out(mut ctx, mut out, value_clone(xs[j]))
+                            if ctx.truncated { return }
+                        }
+                    },
+                    .Obj(m) => {
+                        let vals = m.values_view()
+                        for j in 0..vals.len() {
+                            push_out(mut ctx, mut out, value_clone(vals[j]))
+                            if ctx.truncated { return }
+                        }
+                    },
+                    _ => if !optional {
+                        fail err_runtime("Cannot iterate over ${jq_type(input)} (${jq_short_dump(input)})")
+                    },
+                }
+                return
+            }
             try {
                 let targets = eval_collect(prog, expr, input, env, mut ctx)?
                 for i in 0..targets.len() {
@@ -646,10 +700,9 @@ fn eval_node(
                             }
                         },
                         .Obj(m) => {
-                            let kv = m.keys_view()
-                            for j in 0..kv.len() {
-                                let v = m.get(kv[j]) catch { NotFound {} => .Null }
-                                push_out(mut ctx, mut out, v)
+                            let vals = m.values_view()
+                            for j in 0..vals.len() {
+                                push_out(mut ctx, mut out, value_clone(vals[j]))
                                 if ctx.truncated { return }
                             }
                         },
@@ -683,6 +736,29 @@ fn eval_node(
             eval_obj_entries(prog, entries, 0, input, env, mut ctx, acc, mut out)?
         },
         .Pipe { left, right } => {
+            if prog.nodes[left] is .Iterate { expr: l_expr, optional: l_opt } {
+                if prog.nodes[l_expr] is .Identity {
+                    match input {
+                        .Arr(xs) => {
+                            for i in 0..xs.len() {
+                                eval_node(prog, right, xs[i], env, mut ctx, mut out)?
+                                if ctx.truncated { return }
+                            }
+                        },
+                        .Obj(m) => {
+                            let vals = m.values_view()
+                            for i in 0..vals.len() {
+                                eval_node(prog, right, vals[i], env, mut ctx, mut out)?
+                                if ctx.truncated { return }
+                            }
+                        },
+                        _ => if !l_opt {
+                            fail err_runtime("Cannot iterate over ${jq_type(input)} (${jq_short_dump(input)})")
+                        },
+                    }
+                    return
+                }
+            }
             let mids = eval_collect(prog, left, input, env, mut ctx)?
             for i in 0..mids.len() {
                 eval_node(prog, right, mids[i], env, mut ctx, mut out)?
@@ -1219,14 +1295,35 @@ fn eval_builtin(
 
         // Core
         "select/1" => {
-            let cs = eval_collect(prog, args[0], input, env, mut ctx)?
-            for i in 0..cs.len() {
-                if jq_truthy(cs[i]) { push_out(mut ctx, mut out, value_clone(input)) }
+            if eval_truthy_fast(prog, args[0], input, env, mut ctx)? is .Some(b) {
+                if b { push_out(mut ctx, mut out, value_clone(input)) }
+            } else {
+                let cs = eval_collect(prog, args[0], input, env, mut ctx)?
+                for i in 0..cs.len() {
+                    if jq_truthy(cs[i]) { push_out(mut ctx, mut out, value_clone(input)) }
+                }
             }
         },
         "map/1" => match input {
             .Arr(xs) => {
                 let res: Vec<Value> = Vec.new()
+                if prog.nodes[args[0]] is .Call { name: cn, args: cargs } {
+                    if cn == "select" && cargs.len() == 1 {
+                        let pred = cargs[0]
+                        for i in 0..xs.len() {
+                            if eval_truthy_fast(prog, pred, xs[i], env, mut ctx)? is .Some(b) {
+                                if b { res.push(value_clone(xs[i])) }
+                            } else {
+                                let cs = eval_collect(prog, pred, xs[i], env, mut ctx)?
+                                for j in 0..cs.len() {
+                                    if jq_truthy(cs[j]) { res.push(value_clone(xs[i])) }
+                                }
+                            }
+                        }
+                        push_out(mut ctx, mut out, .Arr(res))
+                        return
+                    }
+                }
                 for i in 0..xs.len() {
                     let vs = eval_collect(prog, args[0], xs[i], env, mut ctx)?
                     for j in 0..vs.len() { res.push(value_clone(vs[j])) }
@@ -2532,4 +2629,109 @@ pub fn to_stream_events(val: Value, prefix: [PathSeg], mut ctx: EvalCtx) -> Vec<
         },
     }
     out
+}
+
+pub fn eval_single_view_fast(
+    prog: Program,
+    node_id: u64,
+    input: Value,
+) -> Option<view Value> from { prog, input } {
+    match prog.nodes[node_id] {
+        .Identity => .Some(input),
+        .Lit(v) => .Some(v),
+        .Field { expr, name, .. } => {
+            if prog.nodes[expr] is .Identity {
+                if input is .Obj(m) {
+                    return m.get_view_str(name)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn eval_truthy_fast(
+    prog: Program,
+    node_id: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+) -> Option<bool> fails { JqErr } {
+    match prog.nodes[node_id] {
+        .Identity => {
+            tick(mut ctx)?
+            .Some(jq_truthy(input))
+        },
+        .Lit(v) => {
+            tick(mut ctx)?
+            .Some(jq_truthy(v))
+        },
+        .Field { expr, name, optional } => {
+            if prog.nodes[expr] is .Identity {
+                tick(mut ctx)?
+                match input {
+                    .Null => return .Some(false),
+                    .Obj(m) => {
+                        if m.get_view_str(name) is .Some(fv) {
+                            return .Some(jq_truthy(fv))
+                        }
+                        return .Some(false)
+                    },
+                    _ => if optional { return .None } else {
+                        fail err_runtime("Cannot index ${jq_type(input)} with string \"$name\"")
+                    },
+                }
+            }
+            .None
+        },
+        .Binary { op, left, right } => {
+            if op == .And {
+                if eval_truthy_fast(prog, left, input, env, mut ctx)? is .Some(lb) {
+                    tick(mut ctx)?
+                    if !lb { return .Some(false) }
+                    return eval_truthy_fast(prog, right, input, env, mut ctx)?
+                }
+                return .None
+            }
+            if op == .Or {
+                if eval_truthy_fast(prog, left, input, env, mut ctx)? is .Some(lb) {
+                    tick(mut ctx)?
+                    if lb { return .Some(true) }
+                    return eval_truthy_fast(prog, right, input, env, mut ctx)?
+                }
+                return .None
+            }
+            if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+                if eval_single_view_fast(prog, left, input) is .Some(lv) {
+                    if eval_single_view_fast(prog, right, input) is .Some(rv) {
+                        tick(mut ctx)?
+                        let r: bool = match op {
+                            .Eq => jq_equal(lv, rv)?,
+                            .Ne => !jq_equal(lv, rv)?,
+                            .Lt => jq_compare(lv, rv)? < 0,
+                            .Le => jq_compare(lv, rv)? <= 0,
+                            .Gt => jq_compare(lv, rv)? > 0,
+                            .Ge => jq_compare(lv, rv)? >= 0,
+                            _ => false,
+                        }
+                        return .Some(r)
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn eval_node_direct(
+    prog: Program,
+    node_id: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    eval_node(prog, node_id, input, env, mut ctx, mut out)?
 }

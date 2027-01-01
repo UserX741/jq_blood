@@ -1,18 +1,17 @@
 namespace jq_blood
 
 struct JsonReader {
-    src: str,
-    bytes: Vec<u8>,
     pos: u64,
 }
 
-fn jr_new(src: str) -> JsonReader {
-    JsonReader { src: src.clone(), bytes: std.bytes.of_str(src), pos: 0 }
+fn jr_new() -> JsonReader {
+    JsonReader { pos: 0 }
 }
 
-fn jr_skip_ws(mut r: JsonReader) {
-    while r.pos < r.bytes.len() {
-        let c = r.bytes[r.pos]
+fn jr_skip_ws(src: str, mut r: JsonReader) {
+    let n = src.len()
+    while r.pos < n {
+        let c = src.byte(r.pos)
         if c == 32 || c == 9 || c == 13 || c == 10 {
             r.pos += 1
         } else {
@@ -28,13 +27,13 @@ fn jr_hex_val(b: u8) -> i64 {
     else { -1 }
 }
 
-fn jr_read_hex4(mut r: JsonReader) -> u64 fails { JqErr } {
-    if r.pos + 4 > r.bytes.len() {
+fn jr_read_hex4(src: str, mut r: JsonReader) -> u64 fails { JqErr } {
+    if r.pos + 4 > src.len() {
         fail err_parse("Invalid unicode escape")
     }
     let acc: i64 = 0
     for _ in 0..4 {
-        let d = jr_hex_val(r.bytes[r.pos])
+        let d = jr_hex_val(src.byte(r.pos))
         if d < 0 {
             fail err_parse("Invalid unicode escape")
         }
@@ -52,14 +51,29 @@ fn push_utf8_cp(mut out: str, cp: u64) {
     }
 }
 
-fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
-    if r.pos >= r.bytes.len() || r.bytes[r.pos] != 34 {
+fn jr_read_string(src: str, mut r: JsonReader) -> str fails { JqErr } {
+    let n = src.len()
+    if r.pos >= n || src.byte(r.pos) != 34 {
         fail err_parse("Expected string")
     }
     r.pos += 1
-    let out: str = ""
-    while r.pos < r.bytes.len() {
-        let b = r.bytes[r.pos]
+    let start = r.pos
+    // Fast path: plain unescaped ASCII string -> single slice clone
+    while r.pos < n {
+        let b = src.byte(r.pos)
+        if b == 34 {
+            let s = src[start..r.pos].clone()
+            r.pos += 1
+            return s
+        }
+        if b < 32 || b == 92 || b >= 128 {
+            break
+        }
+        r.pos += 1
+    }
+    let out: str = src[start..r.pos].clone()
+    while r.pos < n {
+        let b = src.byte(r.pos)
         if b == 34 {
             r.pos += 1
             return out
@@ -69,10 +83,10 @@ fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
         }
         if b == 92 {
             r.pos += 1
-            if r.pos >= r.bytes.len() {
+            if r.pos >= n {
                 fail err_parse("Unfinished escape sequence")
             }
-            let e = r.bytes[r.pos]
+            let e = src.byte(r.pos)
             r.pos += 1
             match e {
                 34 => out.push("\""),
@@ -84,12 +98,12 @@ fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
                 114 => out.push("\r"),
                 116 => out.push("\t"),
                 117 => {
-                    let u1 = jr_read_hex4(mut r)?
+                    let u1 = jr_read_hex4(src, mut r)?
                     if u1 >= 0xD800 && u1 <= 0xDBFF {
-                        if r.pos + 2 <= r.bytes.len() && r.bytes[r.pos] == 92 && r.bytes[r.pos + 1] == 117 {
+                        if r.pos + 2 <= n && src.byte(r.pos) == 92 && src.byte(r.pos + 1) == 117 {
                             let saved = r.pos
                             r.pos += 2
-                            let u2 = jr_read_hex4(mut r)?
+                            let u2 = jr_read_hex4(src, mut r)?
                             if u2 >= 0xDC00 && u2 <= 0xDFFF {
                                 let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
                                 push_utf8_cp(mut out, cp)
@@ -107,10 +121,19 @@ fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
                 _ => fail err_parse("Invalid escape sequence"),
             }
         } else if b < 128 {
-            std.text.push_byte(mut out, b)
+            let run_start = r.pos
             r.pos += 1
+            while r.pos < n {
+                let nb = src.byte(r.pos)
+                if nb >= 32 && nb < 128 && nb != 34 && nb != 92 {
+                    r.pos += 1
+                } else {
+                    break
+                }
+            }
+            out.push(src[run_start..r.pos])
         } else {
-            let dec = std.text.decode_char_bounded(r.src, r.pos, r.src.len())
+            let dec = std.text.decode_char_bounded(src, r.pos, n)
             if dec.len == 0 {
                 fail err_parse("Invalid UTF-8 in JSON string")
             }
@@ -121,106 +144,136 @@ fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
     fail err_parse("Unfinished string")
 }
 
-fn jr_match_lit(mut r: JsonReader, lit: str) -> bool {
-    let lb = std.bytes.of_str(lit)
-    if r.pos + lb.len() > r.bytes.len() {
+fn jr_match_lit(src: str, mut r: JsonReader, lit: str) -> bool {
+    let ln = lit.len()
+    if r.pos + ln > src.len() {
         return false
     }
-    for i in 0..lb.len() {
-        if r.bytes[r.pos + i] != lb[i] {
+    for i in 0..ln {
+        if src.byte(r.pos + i) != lit.byte(i) {
             return false
         }
     }
-    r.pos += lb.len()
+    r.pos += ln
     true
 }
 
-fn jr_read_number(mut r: JsonReader) -> f64 fails { JqErr } {
+fn jr_read_number(src: str, mut r: JsonReader) -> f64 fails { JqErr } {
+    let n = src.len()
     let start = r.pos
-    if r.pos < r.bytes.len() && r.bytes[r.pos] == 45 {
+    let neg = false
+    if r.pos < n && src.byte(r.pos) == 45 {
+        neg = true
         r.pos += 1
     }
-    if r.pos >= r.bytes.len() {
+    if r.pos >= n {
         fail err_parse("Invalid number")
     }
-    if r.bytes[r.pos] == 48 {
+    let int_val: i64 = 0
+    let digits: u64 = 0
+    let b0 = src.byte(r.pos)
+    if b0 == 48 {
         r.pos += 1
-        if r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
-            fail err_parse("Leading zero in number")
+        if r.pos < n {
+            let b1 = src.byte(r.pos)
+            if b1 >= 48 && b1 <= 57 {
+                fail err_parse("Leading zero in number")
+            }
         }
-    } else if r.bytes[r.pos] >= 49 && r.bytes[r.pos] <= 57 {
-        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
-            r.pos += 1
+        digits = 1
+    } else if b0 >= 49 && b0 <= 57 {
+        while r.pos < n {
+            let b = src.byte(r.pos)
+            if b >= 48 && b <= 57 {
+                if digits < 15 {
+                    int_val = int_val * 10 + (b - 48).to_i64()
+                }
+                digits += 1
+                r.pos += 1
+            } else {
+                break
+            }
         }
     } else {
         fail err_parse("Invalid number")
     }
-    if r.pos < r.bytes.len() && r.bytes[r.pos] == 46 {
+    let has_frac_or_exp = false
+    if r.pos < n && src.byte(r.pos) == 46 {
+        has_frac_or_exp = true
         r.pos += 1
         let frac_start = r.pos
-        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
-            r.pos += 1
+        while r.pos < n {
+            let b = src.byte(r.pos)
+            if b >= 48 && b <= 57 { r.pos += 1 } else { break }
         }
         if r.pos == frac_start {
             fail err_parse("Invalid fractional number")
         }
     }
-    if r.pos < r.bytes.len() && (r.bytes[r.pos] == 101 || r.bytes[r.pos] == 69) {
+    if r.pos < n && (src.byte(r.pos) == 101 || src.byte(r.pos) == 69) {
+        has_frac_or_exp = true
         r.pos += 1
-        if r.pos < r.bytes.len() && (r.bytes[r.pos] == 43 || r.bytes[r.pos] == 45) {
+        if r.pos < n && (src.byte(r.pos) == 43 || src.byte(r.pos) == 45) {
             r.pos += 1
         }
         let exp_start = r.pos
-        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
-            r.pos += 1
+        while r.pos < n {
+            let b = src.byte(r.pos)
+            if b >= 48 && b <= 57 { r.pos += 1 } else { break }
         }
         if r.pos == exp_start {
             fail err_parse("Invalid exponent in number")
         }
     }
-    let slice = r.src[start..r.pos]
+    if !has_frac_or_exp && digits <= 15 {
+        let f = int_val.to_f64()
+        return if neg { -f } else { f }
+    }
+    let slice = src[start..r.pos]
     std.num.parse_f64(slice) catch {
         _ => fail err_parse("Invalid number near '$slice'"),
     }
 }
 
-fn jr_read_value(mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
+fn jr_read_value(src: str, mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
     if depth > 512 {
         fail err_parse("JSON nesting depth exceeded")
     }
-    jr_skip_ws(mut r)
-    if r.pos >= r.bytes.len() {
+    let n = src.len()
+    jr_skip_ws(src, mut r)
+    if r.pos >= n {
         fail err_parse("Unexpected end of JSON input")
     }
-    let c = r.bytes[r.pos]
+    let c = src.byte(r.pos)
     if c == 123 {
         r.pos += 1
         let out: Map<str, Value> = Map.new()
-        jr_skip_ws(mut r)
-        if r.pos < r.bytes.len() && r.bytes[r.pos] == 125 {
+        jr_skip_ws(src, mut r)
+        if r.pos < n && src.byte(r.pos) == 125 {
             r.pos += 1
             return .Obj(out)
         }
         loop {
-            jr_skip_ws(mut r)
-            if r.pos >= r.bytes.len() || r.bytes[r.pos] != 34 {
+            jr_skip_ws(src, mut r)
+            if r.pos >= n || src.byte(r.pos) != 34 {
                 fail err_parse("Expected string key in object")
             }
-            let k = jr_read_string(mut r)?
-            jr_skip_ws(mut r)
-            if r.pos >= r.bytes.len() || r.bytes[r.pos] != 58 {
+            let k = jr_read_string(src, mut r)?
+            jr_skip_ws(src, mut r)
+            if r.pos >= n || src.byte(r.pos) != 58 {
                 fail err_parse("Expected ':' after object key")
             }
             r.pos += 1
-            let v = jr_read_value(mut r, depth + 1)?
+            let v = jr_read_value(src, mut r, depth + 1)?
             out.insert(k, v)
-            jr_skip_ws(mut r)
-            if r.pos >= r.bytes.len() {
+            jr_skip_ws(src, mut r)
+            if r.pos >= n {
                 fail err_parse("Unfinished object")
             }
-            if r.bytes[r.pos] == 44 {
+            let nc = src.byte(r.pos)
+            if nc == 44 {
                 r.pos += 1
-            } else if r.bytes[r.pos] == 125 {
+            } else if nc == 125 {
                 r.pos += 1
                 return .Obj(out)
             } else {
@@ -230,21 +283,22 @@ fn jr_read_value(mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
     } else if c == 91 {
         r.pos += 1
         let out: Vec<Value> = Vec.new()
-        jr_skip_ws(mut r)
-        if r.pos < r.bytes.len() && r.bytes[r.pos] == 93 {
+        jr_skip_ws(src, mut r)
+        if r.pos < n && src.byte(r.pos) == 93 {
             r.pos += 1
             return .Arr(out)
         }
         loop {
-            let v = jr_read_value(mut r, depth + 1)?
+            let v = jr_read_value(src, mut r, depth + 1)?
             out.push(v)
-            jr_skip_ws(mut r)
-            if r.pos >= r.bytes.len() {
+            jr_skip_ws(src, mut r)
+            if r.pos >= n {
                 fail err_parse("Unfinished array")
             }
-            if r.bytes[r.pos] == 44 {
+            let nc = src.byte(r.pos)
+            if nc == 44 {
                 r.pos += 1
-            } else if r.bytes[r.pos] == 93 {
+            } else if nc == 93 {
                 r.pos += 1
                 return .Arr(out)
             } else {
@@ -252,41 +306,42 @@ fn jr_read_value(mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
             }
         }
     } else if c == 34 {
-        .Str(jr_read_string(mut r)?)
+        .Str(jr_read_string(src, mut r)?)
     } else if c == 116 {
-        if jr_match_lit(mut r, "true") {
+        if jr_match_lit(src, mut r, "true") {
             .Bool(true)
         } else {
             fail err_parse("Invalid literal")
         }
     } else if c == 102 {
-        if jr_match_lit(mut r, "false") {
+        if jr_match_lit(src, mut r, "false") {
             .Bool(false)
         } else {
             fail err_parse("Invalid literal")
         }
     } else if c == 110 {
-        if jr_match_lit(mut r, "null") {
+        if jr_match_lit(src, mut r, "null") {
             .Null
         } else {
             fail err_parse("Invalid literal")
         }
     } else if c == 45 || (c >= 48 && c <= 57) {
-        .Num(jr_read_number(mut r)?)
+        .Num(jr_read_number(src, mut r)?)
     } else {
         fail err_parse("Unexpected character at position ${r.pos}")
     }
 }
 
 pub fn parse_json_stream(input: str) -> Vec<Value> fails { JqErr } {
-    let r = jr_new(input)
+    let r = jr_new()
     let values: Vec<Value> = Vec.new()
+    let n = input.len()
     loop {
-        jr_skip_ws(mut r)
-        if r.pos >= r.bytes.len() {
+        jr_skip_ws(input, mut r)
+        if r.pos >= n {
             break
         }
-        let v = jr_read_value(mut r, 0)?
+        let v = jr_read_value(input, mut r, 0)?
         values.push(v)
     }
     values
@@ -464,9 +519,7 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
             } else if opts.slurp {
                 inputs.push(.Arr(parsed))
             } else {
-                for i in 0..parsed.len() {
-                    inputs.push(value_clone(parsed[i]))
-                }
+                inputs = parsed
             }
         }
     }
@@ -504,7 +557,7 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
 
     for i in 0..inputs.len() {
         let ok = true
-        let (res, errs, trunc) = eval_filter(prog, inputs[i], vars) catch {
+        let (res, errs, trunc) = eval_filter_with_caps(prog, inputs[i], vars, opts.unlimited) catch {
             e => {
                 if e.kind is .Halt {
                     if e.msg.len() > 0 {
@@ -544,6 +597,11 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
         formatted.push(format_jq_value(all_outputs[i], opts))
     }
 
+    if truncated && error_msg is .None {
+        error_msg = .Some("jq: error: Output truncated at max_outputs safety cap (5000); pass --unlimited for large streams")
+        exit_code = 5
+    }
+
     if opts.exit_status && error_msg is .None {
         if all_outputs.len() == 0 {
             exit_code = 4
@@ -561,4 +619,435 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
         exit_code: exit_code,
         truncated: truncated,
     }
+}
+
+fn push_formatted_value(mut out: str, v: Value, opts: Options, indent_str: str) {
+    if opts.raw_output || opts.join_output {
+        if v is .Str(s) {
+            if opts.ascii_output {
+                out.push(escape_ascii(s))
+            } else {
+                out.push(s)
+            }
+            return
+        }
+    }
+    push_json_value(mut out, v, indent_str, 0, opts.sort_keys, opts.ascii_output)
+}
+
+fn flush_buf(mut buf: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if buf.len() > 0 {
+        std.sys.Stdio.write_out(buf)?
+        buf = ""
+    }
+}
+
+fn build_indent_str(opts: Options) -> str {
+    let indent_str: str = ""
+    if !opts.compact {
+        if opts.tab_indent {
+            indent_str = "\t"
+        } else {
+            for _ in 0..opts.indent {
+                indent_str.push(" ")
+            }
+        }
+    }
+    indent_str
+}
+
+fn build_initial_vars(opts: Options) -> Map<str, Value> {
+    let vars: Map<str, Value> = Map.new()
+    let ak = opts.args.keys_view()
+    for i in 0..ak.len() {
+        let k = ak[i]
+        if opts.args.get_view_str(k) is .Some(v) {
+            vars.insert(k.clone(), .Str(v.to_owned()))
+        }
+    }
+    let ajk = opts.arg_json.keys_view()
+    for i in 0..ajk.len() {
+        let k = ajk[i]
+        if opts.arg_json.get_view_str(k) is .Some(v) {
+            vars.insert(k.clone(), value_clone(v))
+        }
+    }
+    vars
+}
+
+/// Streaming CLI entry point: avoids duplicating the full DOM in memory and
+/// flushes formatted output to stdout in ~64 KB chunks while preserving exact
+/// jq semantics, safety caps, and exit codes.
+pub fn run_jq_cli_stream(
+    filter: str,
+    raw_input: str,
+    opts: Options,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if is_blank(filter) {
+        return 0
+    }
+    let prog = parse_filter(filter) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.msg)
+            return 3
+        }
+    }
+
+    // Fast streaming path for JSON streams without -n/-R/-s/--stream
+    if !opts.null_input && !opts.raw_input && !opts.slurp && !opts.stream {
+        let root_node = prog.nodes[prog.root]
+        let is_id = root_node is .Identity
+        let is_pipe_iter = false
+        let pipe_rhs: u64 = 0
+        if root_node is .Pipe { left, right } {
+            if prog.nodes[left] is .Iterate { expr: l_expr, .. } {
+                if prog.nodes[l_expr] is .Identity {
+                    is_pipe_iter = true
+                    pipe_rhs = right
+                }
+            }
+        }
+        let is_map_select = false
+        let ms_pred: u64 = 0
+        if root_node is .Call { name: cn, args: cargs } {
+            if cn == "map" && cargs.len() == 1 {
+                if prog.nodes[cargs[0]] is .Call { name: sn, args: sargs } {
+                    if sn == "select" && sargs.len() == 1 {
+                        is_map_select = true
+                        ms_pred = sargs[0]
+                    }
+                }
+            }
+        }
+
+        if opts.compact && (is_id || is_pipe_iter || is_map_select) {
+            let r = jr_new()
+            let n = raw_input.len()
+            let sep = if opts.join_output { "" } else { "\n" }
+            let buf: str = ""
+            let vars = build_initial_vars(opts)
+            let env = Env { vars: vars, defs: Map.new() }
+            let max_out: u64 = if opts.unlimited { 1000000000000 } else { 5000 }
+            let max_steps: u64 = if opts.unlimited { 1000000000000 } else { 400000 }
+            let max_depth: u64 = if opts.unlimited { 10000 } else { 200 }
+            let emitted_top: u64 = 0
+            let last_truthy = false
+            let truncated = false
+            let err_msg: Option<str> = .None
+            let exit_code: u8 = 0
+
+            loop {
+                jr_skip_ws(raw_input, mut r)
+                if r.pos >= n {
+                    break
+                }
+                if raw_input.byte(r.pos) == 91 {
+                    r.pos += 1
+                    jr_skip_ws(raw_input, mut r)
+                    let elem_count: u64 = 0
+                    if is_id {
+                        if emitted_top >= max_out {
+                            truncated = true
+                            break
+                        }
+                        if emitted_top > 0 { buf.push(sep) }
+                        buf.push("[")
+                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                            r.pos += 1
+                        } else {
+                            loop {
+                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                    e => {
+                                        err_msg = .Some(e.msg)
+                                        exit_code = 4
+                                        break
+                                    }
+                                }
+                                if elem_count > 0 { buf.push(",") }
+                                push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
+                                elem_count += 1
+                                if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                jr_skip_ws(raw_input, mut r)
+                                if r.pos >= n {
+                                    err_msg = .Some("jq: parse error: Unfinished array")
+                                    exit_code = 4
+                                    break
+                                }
+                                let nc = raw_input.byte(r.pos)
+                                if nc == 44 {
+                                    r.pos += 1
+                                } else if nc == 93 {
+                                    r.pos += 1
+                                    break
+                                } else {
+                                    err_msg = .Some("jq: parse error: Expected ',' or ']' in array")
+                                    exit_code = 4
+                                    break
+                                }
+                            }
+                        }
+                        if err_msg is .Some(_) { break }
+                        buf.push("]")
+                        emitted_top += 1
+                        last_truthy = true
+                        if buf.len() >= 65536 { flush_buf(mut buf)? }
+                    } else if is_pipe_iter {
+                        let ctx = make_eval_ctx()
+                        ctx.max_steps = max_steps
+                        ctx.max_outputs = max_out
+                        ctx.max_depth = max_depth
+                        let tmp_out: Vec<Value> = Vec.new()
+                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                            r.pos += 1
+                        } else {
+                            loop {
+                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                    e => {
+                                        err_msg = .Some(e.msg)
+                                        exit_code = 4
+                                        break
+                                    }
+                                }
+                                tmp_out.clear()
+                                let eval_ok = true
+                                eval_node_direct(prog, pipe_rhs, el, env, mut ctx, mut tmp_out) catch {
+                                    e => {
+                                        if e.kind is .Halt {
+                                            if e.msg.len() > 0 { err_msg = .Some(e.msg.clone()) }
+                                        } else {
+                                            err_msg = .Some("jq: error: ${e.msg}")
+                                        }
+                                        exit_code = e.exit_code
+                                        eval_ok = false
+                                    }
+                                }
+                                for oi in 0..ctx.stderr.len() {
+                                    std.sys.Stdio.eprintln(ctx.stderr[oi])
+                                }
+                                ctx.stderr.clear()
+                                if !eval_ok { break }
+                                for oi in 0..tmp_out.len() {
+                                    if emitted_top >= max_out {
+                                        truncated = true
+                                        break
+                                    }
+                                    if emitted_top > 0 { buf.push(sep) }
+                                    push_formatted_value(mut buf, tmp_out[oi], opts, "")
+                                    last_truthy = jq_truthy(tmp_out[oi])
+                                    emitted_top += 1
+                                    if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                }
+                                if ctx.truncated || truncated {
+                                    truncated = true
+                                    break
+                                }
+                                jr_skip_ws(raw_input, mut r)
+                                if r.pos >= n {
+                                    err_msg = .Some("jq: parse error: Unfinished array")
+                                    exit_code = 4
+                                    break
+                                }
+                                let nc = raw_input.byte(r.pos)
+                                if nc == 44 {
+                                    r.pos += 1
+                                } else if nc == 93 {
+                                    r.pos += 1
+                                    break
+                                } else {
+                                    err_msg = .Some("jq: parse error: Expected ',' or ']' in array")
+                                    exit_code = 4
+                                    break
+                                }
+                            }
+                        }
+                        if (err_msg is .Some(_)) || truncated { break }
+                    } else {
+                        // map(select(pred))
+                        if emitted_top >= max_out {
+                            truncated = true
+                            break
+                        }
+                        let ctx = make_eval_ctx()
+                        ctx.max_steps = max_steps
+                        ctx.max_outputs = max_out
+                        ctx.max_depth = max_depth
+                        let emitted_el: u64 = 0
+                        if emitted_top > 0 { buf.push(sep) }
+                        buf.push("[")
+                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                            r.pos += 1
+                        } else {
+                            loop {
+                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                    e => {
+                                        err_msg = .Some(e.msg)
+                                        exit_code = 4
+                                        break
+                                    }
+                                }
+                                let keep_ok = true
+                                let fast_res: Option<bool> = eval_truthy_fast(prog, ms_pred, el, env, mut ctx) catch {
+                                    e => {
+                                        if e.kind is .Halt {
+                                            if e.msg.len() > 0 { err_msg = .Some(e.msg.clone()) }
+                                        } else {
+                                            err_msg = .Some("jq: error: ${e.msg}")
+                                        }
+                                        exit_code = e.exit_code
+                                        keep_ok = false
+                                        .None
+                                    }
+                                }
+                                if !keep_ok { break }
+                                if fast_res is .Some(b) {
+                                    if b {
+                                        if emitted_el > 0 { buf.push(",") }
+                                        push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
+                                        emitted_el += 1
+                                        if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                    }
+                                } else {
+                                    let tmp_out: Vec<Value> = Vec.new()
+                                    let fb_ok = true
+                                    eval_node_direct(prog, ms_pred, el, env, mut ctx, mut tmp_out) catch {
+                                        e => {
+                                            if e.kind is .Halt {
+                                                if e.msg.len() > 0 { err_msg = .Some(e.msg.clone()) }
+                                            } else {
+                                                err_msg = .Some("jq: error: ${e.msg}")
+                                            }
+                                            exit_code = e.exit_code
+                                            fb_ok = false
+                                        }
+                                    }
+                                    for oi in 0..ctx.stderr.len() {
+                                        std.sys.Stdio.eprintln(ctx.stderr[oi])
+                                    }
+                                    ctx.stderr.clear()
+                                    if !fb_ok { break }
+                                    for ti in 0..tmp_out.len() {
+                                        if jq_truthy(tmp_out[ti]) {
+                                            if emitted_el > 0 { buf.push(",") }
+                                            push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
+                                            emitted_el += 1
+                                            if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                        }
+                                    }
+                                    if ctx.truncated {
+                                        truncated = true
+                                        break
+                                    }
+                                }
+                                jr_skip_ws(raw_input, mut r)
+                                if r.pos >= n {
+                                    err_msg = .Some("jq: parse error: Unfinished array")
+                                    exit_code = 4
+                                    break
+                                }
+                                let nc = raw_input.byte(r.pos)
+                                if nc == 44 {
+                                    r.pos += 1
+                                } else if nc == 93 {
+                                    r.pos += 1
+                                    break
+                                } else {
+                                    err_msg = .Some("jq: parse error: Expected ',' or ']' in array")
+                                    exit_code = 4
+                                    break
+                                }
+                            }
+                        }
+                        if err_msg is .Some(_) { break }
+                        buf.push("]")
+                        emitted_top += 1
+                        last_truthy = true
+                        if buf.len() >= 65536 { flush_buf(mut buf)? }
+                    }
+                } else {
+                    // Non-array top-level value: delegate cleanly via standard evaluator
+                    let v = jr_read_value(raw_input, mut r, 0) catch {
+                        e => {
+                            err_msg = .Some(e.msg)
+                            exit_code = 4
+                            break
+                        }
+                    }
+                    let eval_ok = true
+                    let (res, errs, trunc) = eval_filter_with_caps(prog, v, build_initial_vars(opts), opts.unlimited) catch {
+                        e => {
+                            if e.kind is .Halt {
+                                if e.msg.len() > 0 { err_msg = .Some(e.msg.clone()) }
+                            } else {
+                                err_msg = .Some("jq: error: ${e.msg}")
+                            }
+                            exit_code = e.exit_code
+                            eval_ok = false
+                            let er: Vec<Value> = Vec.new()
+                            let ee: Vec<str> = Vec.new()
+                            (er, ee, false)
+                        }
+                    }
+                    for ei in 0..errs.len() {
+                        std.sys.Stdio.eprintln(errs[ei])
+                    }
+                    if !eval_ok { break }
+                    for oi in 0..res.len() {
+                        if emitted_top >= max_out {
+                            truncated = true
+                            break
+                        }
+                        if emitted_top > 0 { buf.push(sep) }
+                        push_formatted_value(mut buf, res[oi], opts, "")
+                        last_truthy = jq_truthy(res[oi])
+                        emitted_top += 1
+                        if buf.len() >= 65536 { flush_buf(mut buf)? }
+                    }
+                    if trunc {
+                        truncated = true
+                        break
+                    }
+                }
+            }
+
+            if err_msg is .None || is_pipe_iter {
+                if emitted_top > 0 && !opts.join_output {
+                    buf.push("\n")
+                }
+                flush_buf(mut buf)?
+            }
+
+            if truncated && err_msg is .None {
+                err_msg = .Some("jq: error: Output truncated at max_outputs safety cap (5000); pass --unlimited for large streams")
+                exit_code = 5
+            }
+            if opts.exit_status && err_msg is .None {
+                if emitted_top == 0 {
+                    exit_code = 4
+                } else {
+                    exit_code = if last_truthy { 0 } else { 1 }
+                }
+            }
+            if err_msg is .Some(msg) {
+                std.sys.Stdio.eprintln(msg)
+            }
+            return exit_code
+        }
+    }
+
+    // Fallback for -n/-R/-s/--stream/non-compact/general filters
+    let res = run_jq(filter, raw_input, opts)
+    for i in 0..res.stderr.len() {
+        std.sys.Stdio.eprintln(res.stderr[i])
+    }
+    if res.formatted.len() > 0 || res.outputs.len() > 0 {
+        if opts.join_output {
+            std.sys.Stdio.write_out(res.formatted)?
+        } else {
+            std.sys.Stdio.write_out("${res.formatted}\n")?
+        }
+    }
+    if res.error is .Some(err) {
+        std.sys.Stdio.eprintln(err)
+    }
+    res.exit_code
 }
