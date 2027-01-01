@@ -355,7 +355,14 @@ For details on cross-compilation, check out the [GitHub Actions file](.github/wo
 
 ### License
 
-`jq` is released under the [MIT License](COPYING). `jq`'s documentation is
-licensed under the [Creative Commons CC BY 3.0](COPYING).
-`jq` uses parts of the open source C library "decNumber", which is
-distributed under [ICU License](COPYING).
+**This repository’s own code** (`jq_blood/`, `src-web/`, docs/CI) is licensed
+under the **GNU GPL v3.0 only** (`GPL-3.0-only`) — see [`LICENSE`](LICENSE)
+for the full official text and scope notes.
+
+Upstream-derived material kept in this tree keeps its original terms in
+[`COPYING`](COPYING): upstream `jq` is released under the MIT License,
+`jq`’s documentation is licensed under CC BY 3.0, and `jq` uses parts of
+the open source C library “decNumber” under the ICU License. The
+`vendor/oniguruma` submodule is governed by its own upstream license.
+Upstream `jq` (`jqlang.org` / `play.jqlang.org`) is referenced here as the
+original project only — see [Upstream reference](#upstream-reference-original-project).

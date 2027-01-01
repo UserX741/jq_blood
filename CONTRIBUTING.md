@@ -140,6 +140,14 @@ $B --unlimited -c '.' truncarr.json                                # truncated a
 - Unseeded `Map`/`Set` caveat: input-controlled keys (JSON objects) are not
   hash-flooding resistant — see `PORT_GAPS.md`; don’t claim otherwise.
 
+## License
+
+Repo-originated code (`jq_blood/`, `src-web/`, docs/CI) is licensed
+**GPL-3.0-only** — see [`LICENSE`](LICENSE). Upstream-derived material
+keeps its terms in [`COPYING`](COPYING) (upstream `jq` MIT / docs CC BY 3.0 /
+`decNumber` ICU), and `vendor/oniguruma` keeps its own submodule terms.
+Do not add files under other license terms without updating `LICENSE`.
+
 ## Repository hygiene (strict)
 
 - **No AI/tooling clutter in the repo:** no assistant configs
