@@ -59,6 +59,15 @@ with `clang`/`lld` (`.github/workflows/blood-build.yml`).
 - `env/0`: Returns `{}` (matching `src-web/jq` baseline; CLI does not
   expose host environment variables, even though `std.os.environ_bytes()`
   exists in Blood 0.0.30).
+- Unseeded `Map` for JSON object keys (Blood skill audit): JSON object
+  keys are input-controlled, and `jq_blood` stores them in unseeded
+  `Map<str, Value>` (preserving `src-web/jq` insertion-order semantics).
+  Per the Blood skill's pitfalls, unseeded maps do not mitigate
+  crafted-key hash-collision (hash-flooding) denial of service.
+  `std.SecureMap` would require the `std.sys.Random` host service inside
+  the pure evaluator (incompatible with `--engine vm` tests), so this is
+  an accepted, documented caveat for a local CLI rather than a silent
+  claim of hash-flooding resistance.
 - Regex flags `x`, `l`, `p`, `n`: Accepted as no-ops; `regex 0.1.0` syntax
   differs from Oniguruma on advanced features (e.g., backreferences,
   lookarounds).
