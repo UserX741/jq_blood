@@ -2,6 +2,7 @@
   "name": "blood-jq-web",
   "private": true,
   "version": "1.8.2",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000",
@@ -20,7 +21,7 @@
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.2",
     "tailwindcss": "^4.1.11",
-    "typescript": "^5.8.3",
+    "typescript": "^7.1.2",
     "vite": "^7.0.0"
   }
 }

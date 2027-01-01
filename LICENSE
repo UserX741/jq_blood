@@ -1,0 +1,51 @@
+MIT License
+
+Copyright (c) 2027 GECICI_KULLANICI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Scope and third-party material
+==============================
+
+Code originated in this repository is licensed under the MIT License above:
+
+- `jq_blood/` — the Blood 0.0.30 port of the `src-web/jq` engine
+  (including the streaming CLI, benchmarks, and tests)
+- `src-web/` — the React/Vite/TypeScript jq Playground web app,
+  including the restored TypeScript engine in `src-web/jq/`
+- `CONTRIBUTING.md`, `README.md`, and CI configuration
+
+Material NOT covered by the MIT grant above keeps its own terms:
+
+- `COPYING` — upstream `jq` terms for upstream-derived material kept in
+  this tree: MIT (copyright Stephen Dolan, 2012) for the jq code,
+  CC BY 3.0 for the documentation under `docs/`, plus separate notices
+  for David M. Gay's `dtoa.c`/`g_fmt.c` and the `decNumber` library
+  (ICU License). See `COPYING` for the full texts.
+- `vendor/oniguruma` — a git submodule of the Oniguruma regex library,
+  governed by its own upstream license in that submodule.
+- Upstream `jq` (jqlang) is referenced only as a benchmark/parity
+  oracle and documentation link (`jqlang.org`, `play.jqlang.org`);
+  those sites and the upstream project are not part of this repository
+  and are not licensed by this file.
+
+If you received this repository without `COPYING`, the upstream terms
+above still apply to the upstream-derived portions described there.
