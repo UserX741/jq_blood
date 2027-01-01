@@ -1,0 +1,2535 @@
+namespace jq_blood
+
+pub struct UserDef {
+    pub name: str,
+    pub params: Vec<str>,
+    pub body: u64,
+    pub vars: Map<str, Value>,
+    pub defs: Map<str, u64>,
+}
+
+pub struct Env {
+    pub vars: Map<str, Value>,
+    pub defs: Map<str, u64>,
+}
+
+pub struct EvalCtx {
+    pub stderr: Vec<str>,
+    pub defs: Vec<UserDef>,
+    pub steps: u64,
+    pub max_steps: u64,
+    pub depth: u64,
+    pub max_depth: u64,
+    pub max_outputs: u64,
+    pub truncated: bool,
+}
+
+pub fn make_eval_ctx() -> EvalCtx {
+    EvalCtx {
+        stderr: Vec.new(),
+        defs: Vec.new(),
+        steps: 0,
+        max_steps: 400000,
+        depth: 0,
+        max_depth: 200,
+        max_outputs: 5000,
+        truncated: false,
+    }
+}
+
+fn clone_vars(m: Map<str, Value>) -> Map<str, Value> {
+    let out: Map<str, Value> = Map.new()
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        let k = kv[i]
+        let v = m.get(k) catch { NotFound {} => .Null }
+        out.insert(k.clone(), value_clone(v))
+    }
+    out
+}
+
+fn clone_defs(m: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        let k = kv[i]
+        let v = m.get(k) catch { NotFound {} => 0 }
+        out.insert(k.clone(), v)
+    }
+    out
+}
+
+fn clone_env(e: Env) -> Env {
+    Env { vars: clone_vars(e.vars), defs: clone_defs(e.defs) }
+}
+
+fn clone_path(p: [PathSeg]) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.with_capacity(p.len())
+    for i in 0..p.len() {
+        match p[i] {
+            .Key(k) => out.push(.Key(k.clone())),
+            .Idx(n) => out.push(.Idx(n)),
+        }
+    }
+    out
+}
+
+fn push_out(mut ctx: EvalCtx, mut out: Vec<Value>, move v: Value) {
+    if out.len() >= ctx.max_outputs {
+        ctx.truncated = true
+        return
+    }
+    out.push(move v)
+}
+
+fn tick(mut ctx: EvalCtx) fails { JqErr } {
+    ctx.steps += 1
+    if ctx.steps > ctx.max_steps {
+        fail err_runtime("Execution step limit exceeded (possible infinite recursion or loop)")
+    }
+}
+
+fn def_key(name: str, arity: u64) -> str {
+    "$name/$arity"
+}
+
+fn bind_pattern(prog: Program, pat_idx: u64, val: Value, mut vars: Map<str, Value>) fails { JqErr } {
+    let pat = prog.patterns[pat_idx]
+    match pat {
+        .Var(name) => {
+            vars.insert(name.clone(), value_clone(val))
+        },
+        .Arr(items) => {
+            match val {
+                .Null => {
+                    for i in 0..items.len() {
+                        bind_pattern(prog, items[i], .Null, mut vars)?
+                    }
+                },
+                .Arr(xs) => {
+                    for i in 0..items.len() {
+                        let iv: Value = if i < xs.len() { value_clone(xs[i]) } else { .Null }
+                        bind_pattern(prog, items[i], iv, mut vars)?
+                    }
+                },
+                _ => fail err_runtime("Cannot index ${jq_type(val)} with number"),
+            }
+        },
+        .Obj(entries) => {
+            match val {
+                .Null => {
+                    for i in 0..entries.len() {
+                        let e = entries[i]
+                        if e.key_var is .Some(kv) {
+                            vars.insert(kv.clone(), .Null)
+                        }
+                        bind_pattern(prog, e.pat_idx, .Null, mut vars)?
+                    }
+                },
+                .Obj(m) => {
+                    for i in 0..entries.len() {
+                        let e = entries[i]
+                        let sv = m.get(e.key) catch { NotFound {} => .Null }
+                        if e.key_var is .Some(kv) {
+                            vars.insert(kv.clone(), value_clone(sv))
+                        }
+                        bind_pattern(prog, e.pat_idx, sv, mut vars)?
+                    }
+                },
+                _ => fail err_runtime("Cannot index ${jq_type(val)} with string"),
+            }
+        },
+    }
+}
+
+fn eval_single(prog: Program, node_id: u64, input: Value, env: Env, mut ctx: EvalCtx) -> Value fails { JqErr } {
+    let out: Vec<Value> = Vec.new()
+    eval_node(prog, node_id, input, env, mut ctx, mut out)?
+    if out.len() > 0 {
+        value_clone(out[0])
+    } else {
+        .Null
+    }
+}
+
+fn eval_collect(prog: Program, node_id: u64, input: Value, env: Env, mut ctx: EvalCtx) -> Vec<Value> fails { JqErr } {
+    let out: Vec<Value> = Vec.new()
+    eval_node(prog, node_id, input, env, mut ctx, mut out)?
+    out
+}
+
+fn eval_object_cartesian(
+    prog: Program,
+    keys: [u64],
+    vals: [u64],
+    idx: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    acc: Map<str, Value>,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if ctx.truncated { return }
+    if idx >= keys.len() {
+        push_out(mut ctx, mut out, .Obj(clone_vars(acc)))
+        return
+    }
+    let ks = eval_collect(prog, keys[idx], input, env, mut ctx)?
+    for ki in 0..ks.len() {
+        let kv = ks[ki]
+        let .Str(kstr) = kv else {
+            fail err_runtime("Cannot use ${jq_type(kv)} (${jq_short_dump(kv)}) as object key")
+        }
+        let vs = eval_collect(prog, vals[idx], input, env, mut ctx)?
+        for vi in 0..vs.len() {
+            let next_acc = clone_vars(acc)
+            next_acc.insert(kstr.clone(), value_clone(vs[vi]))
+            eval_object_cartesian(prog, keys, vals, idx + 1, input, env, mut ctx, next_acc, mut out)?
+        }
+    }
+}
+
+fn eval_interp(
+    prog: Program,
+    parts: [StringPart],
+    idx: u64,
+    acc: str,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if idx >= parts.len() {
+        push_out(mut ctx, mut out, .Str(acc.clone()))
+        return
+    }
+    match parts[idx] {
+        .Text(t) => {
+            let next = std.text.concat(acc, t)
+            eval_interp(prog, parts, idx + 1, next, input, env, mut ctx, mut out)?
+        },
+        .Expr(eid) => {
+            let vs = eval_collect(prog, eid, input, env, mut ctx)?
+            for i in 0..vs.len() {
+                let next = std.text.concat(acc, jq_to_string(vs[i]))
+                eval_interp(prog, parts, idx + 1, next, input, env, mut ctx, mut out)?
+            }
+        },
+    }
+}
+
+fn eval_fmt_interp(
+    prog: Program,
+    fmt_name: str,
+    parts: [StringPart],
+    idx: u64,
+    acc: str,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if idx >= parts.len() {
+        push_out(mut ctx, mut out, .Str(acc.clone()))
+        return
+    }
+    match parts[idx] {
+        .Text(t) => {
+            let next = std.text.concat(acc, t)
+            eval_fmt_interp(prog, fmt_name, parts, idx + 1, next, input, env, mut ctx, mut out)?
+        },
+        .Expr(eid) => {
+            let vs = eval_collect(prog, eid, input, env, mut ctx)?
+            for i in 0..vs.len() {
+                let f = jq_format(fmt_name, vs[i])?
+                let next = std.text.concat(acc, f)
+                eval_fmt_interp(prog, fmt_name, parts, idx + 1, next, input, env, mut ctx, mut out)?
+            }
+        },
+    }
+}
+
+fn collect_recurse_desc(val: Value, mut ctx: EvalCtx, mut out: Vec<Value>) fails { JqErr } {
+    tick(mut ctx)?
+    push_out(mut ctx, mut out, value_clone(val))
+    if ctx.truncated { return }
+    match val {
+        .Arr(xs) => {
+            for i in 0..xs.len() {
+                collect_recurse_desc(xs[i], mut ctx, mut out)?
+                if ctx.truncated { return }
+            }
+        },
+        .Obj(m) => {
+            let kv = m.keys_view()
+            for i in 0..kv.len() {
+                let v = m.get(kv[i]) catch { NotFound {} => .Null }
+                collect_recurse_desc(v, mut ctx, mut out)?
+                if ctx.truncated { return }
+            }
+        },
+        _ => (),
+    }
+}
+
+fn collect_walk_paths(val: Value, curr: [PathSeg], mut ctx: EvalCtx, mut out: Vec<Vec<PathSeg>>) fails { JqErr } {
+    tick(mut ctx)?
+    out.push(clone_path(curr))
+    match val {
+        .Arr(xs) => {
+            for i in 0..xs.len() {
+                let next = clone_path(curr)
+                next.push(.Idx(i.to_i64()))
+                collect_walk_paths(xs[i], next, mut ctx, mut out)?
+            }
+        },
+        .Obj(m) => {
+            let kv = m.keys_view()
+            for i in 0..kv.len() {
+                let k = kv[i]
+                let v = m.get(k) catch { NotFound {} => .Null }
+                let next = clone_path(curr)
+                next.push(.Key(k.clone()))
+                collect_walk_paths(v, next, mut ctx, mut out)?
+            }
+        },
+        _ => (),
+    }
+}
+
+fn collect_paths(
+    prog: Program,
+    node_id: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    prefix: [PathSeg],
+    mut out: Vec<Vec<PathSeg>>,
+) fails { JqErr } {
+    tick(mut ctx)?
+    let node = prog.nodes[node_id]
+    match node {
+        .Identity => out.push(clone_path(prefix)),
+        .Empty => (),
+        .Pipe { left, right } => {
+            let p1s: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, left, input, env, mut ctx, prefix, mut p1s)?
+            for i in 0..p1s.len() {
+                let p1 = p1s[i]
+                let rel = p1[prefix.len()..p1.len()]
+                let mid = jq_get_path(input, rel)?
+                collect_paths(prog, right, mid, env, mut ctx, p1, mut out)?
+            }
+        },
+        .Comma { left, right } => {
+            collect_paths(prog, left, input, env, mut ctx, prefix, mut out)?
+            collect_paths(prog, right, input, env, mut ctx, prefix, mut out)?
+        },
+        .Field { expr, name, optional } => {
+            let bases: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, expr, input, env, mut ctx, prefix, mut bases)?
+            for i in 0..bases.len() {
+                let b = bases[i]
+                let rel = b[prefix.len()..b.len()]
+                let target = jq_get_path(input, rel)?
+                if !(target is .Null) && !(target is .Obj(_)) {
+                    if !optional {
+                        fail err_runtime("Cannot index ${jq_type(target)} with string \"$name\"")
+                    }
+                    continue
+                }
+                let next = clone_path(b)
+                next.push(.Key(name.clone()))
+                out.push(next)
+            }
+        },
+        .Index { expr, index, optional } => {
+            let bases: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, expr, input, env, mut ctx, prefix, mut bases)?
+            for i in 0..bases.len() {
+                let b = bases[i]
+                let rel = b[prefix.len()..b.len()]
+                let target = jq_get_path(input, rel)?
+                let ks = eval_collect(prog, index, input, env, mut ctx)?
+                for j in 0..ks.len() {
+                    match ks[j] {
+                        .Str(k) => {
+                            if !(target is .Null) && !(target is .Obj(_)) {
+                                if !optional { fail err_runtime("Cannot index ${jq_type(target)} with string \"$k\"") }
+                                continue
+                            }
+                            let next = clone_path(b)
+                            next.push(.Key(k.clone()))
+                            out.push(next)
+                        },
+                        .Num(n) => {
+                            if !(target is .Null) && !(target is .Arr(_)) {
+                                if !optional { fail err_runtime("Cannot index ${jq_type(target)} with number") }
+                                continue
+                            }
+                            let seg = n.to_i64()
+                            if seg < 0 {
+                                if target is .Arr(xs) {
+                                    seg = xs.len().to_i64() + seg
+                                }
+                            }
+                            let next = clone_path(b)
+                            next.push(.Idx(seg))
+                            out.push(next)
+                        },
+                        other => if !optional {
+                            fail err_runtime("Cannot index ${jq_type(target)} with ${jq_type(other)}")
+                        },
+                    }
+                }
+            }
+        },
+        .Iterate { expr, optional } => {
+            let bases: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, expr, input, env, mut ctx, prefix, mut bases)?
+            for i in 0..bases.len() {
+                let b = bases[i]
+                let rel = b[prefix.len()..b.len()]
+                let target = jq_get_path(input, rel)?
+                match target {
+                    .Arr(xs) => {
+                        for j in 0..xs.len() {
+                            let next = clone_path(b)
+                            next.push(.Idx(j.to_i64()))
+                            out.push(next)
+                        }
+                    },
+                    .Obj(m) => {
+                        let kv = m.keys_view()
+                        for j in 0..kv.len() {
+                            let next = clone_path(b)
+                            next.push(.Key(kv[j].clone()))
+                            out.push(next)
+                        }
+                    },
+                    _ => if !optional {
+                        fail err_runtime("Cannot iterate over ${jq_type(target)} (${jq_short_dump(target)})")
+                    },
+                }
+            }
+        },
+        .Optional(inner) => {
+            let tmp: Vec<Vec<PathSeg>> = Vec.new()
+            try {
+                collect_paths(prog, inner, input, env, mut ctx, prefix, mut tmp)?
+                for i in 0..tmp.len() { out.push(clone_path(tmp[i])) }
+            } catch {
+                JqErr { kind, .. } => if kind is .Halt { fail err_halt("", 5) },
+            }
+        },
+        .RecurseDesc => {
+            collect_walk_paths(input, prefix, mut ctx, mut out)?
+        },
+        .Call { name, args } => {
+            if name == "select" && args.len() == 1 {
+                let cs = eval_collect(prog, args[0], input, env, mut ctx)?
+                for i in 0..cs.len() {
+                    if jq_truthy(cs[i]) { out.push(clone_path(prefix)) }
+                }
+            } else if name == "arrays" && args.len() == 0 {
+                if input is .Arr(_) { out.push(clone_path(prefix)) }
+            } else if name == "objects" && args.len() == 0 {
+                if input is .Obj(_) { out.push(clone_path(prefix)) }
+            } else if name == "scalars" && args.len() == 0 {
+                if !(input is .Arr(_)) && !(input is .Obj(_)) { out.push(clone_path(prefix)) }
+            } else if name == "iterables" && args.len() == 0 {
+                if (input is .Arr(_)) || (input is .Obj(_)) { out.push(clone_path(prefix)) }
+            } else if name == "numbers" && args.len() == 0 {
+                if input is .Num(_) { out.push(clone_path(prefix)) }
+            } else if name == "strings" && args.len() == 0 {
+                if input is .Str(_) { out.push(clone_path(prefix)) }
+            } else if name == "booleans" && args.len() == 0 {
+                if input is .Bool(_) { out.push(clone_path(prefix)) }
+            } else if name == "nulls" && args.len() == 0 {
+                if input is .Null { out.push(clone_path(prefix)) }
+            } else if name == "values" && args.len() == 0 {
+                if !(input is .Null) { out.push(clone_path(prefix)) }
+            } else if name == "first" && args.len() == 0 {
+                if input is .Arr(_) {
+                    let next = clone_path(prefix)
+                    next.push(.Idx(0))
+                    out.push(next)
+                }
+            } else if name == "last" && args.len() == 0 {
+                if input is .Arr(xs) {
+                    if xs.len() > 0 {
+                        let next = clone_path(prefix)
+                        next.push(.Idx((xs.len() - 1).to_i64()))
+                        out.push(next)
+                    }
+                }
+            } else {
+                fail err_runtime("Invalid path expression with result $name")
+            }
+        },
+        _ => fail err_runtime("Invalid path expression"),
+    }
+}
+
+fn path_to_value(p: [PathSeg]) -> Value {
+    let arr: Vec<Value> = Vec.with_capacity(p.len())
+    for i in 0..p.len() {
+        match p[i] {
+            .Key(k) => arr.push(.Str(k.clone())),
+            .Idx(n) => arr.push(.Num(n.to_f64())),
+        }
+    }
+    .Arr(arr)
+}
+
+fn value_to_path(v: Value) -> Vec<PathSeg> fails { JqErr } {
+    let .Arr(xs) = v else { fail err_runtime("Path must be an array") }
+    let out: Vec<PathSeg> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        match xs[i] {
+            .Str(k) => out.push(.Key(k.clone())),
+            .Num(n) => out.push(.Idx(n.to_i64())),
+            _ => fail err_runtime("Invalid path segment"),
+        }
+    }
+    out
+}
+
+pub fn eval_filter(prog: Program, input: Value, initial_vars: Map<str, Value>) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
+    let ctx = make_eval_ctx()
+    let env = Env { vars: clone_vars(initial_vars), defs: Map.new() }
+    let out: Vec<Value> = Vec.new()
+    eval_node(prog, prog.root, input, env, mut ctx, mut out)?
+    (out, ctx.stderr, ctx.truncated)
+}
+
+fn eval_node(
+    prog: Program,
+    node_id: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if ctx.truncated { return }
+    tick(mut ctx)?
+    if ctx.depth > ctx.max_depth {
+        fail err_runtime("Maximum recursion depth exceeded")
+    }
+    let node = prog.nodes[node_id]
+    match node {
+        .Identity => push_out(mut ctx, mut out, value_clone(input)),
+        .Lit(v) => push_out(mut ctx, mut out, value_clone(v)),
+        .Empty => (),
+        .Var(name) => {
+            let v = env.vars.get(name) catch {
+                NotFound {} => fail err_runtime("$$$name is not defined"),
+            }
+            push_out(mut ctx, mut out, value_clone(v))
+        },
+        .RecurseDesc => collect_recurse_desc(input, mut ctx, mut out)?,
+        .StringInterp(parts) => eval_interp(prog, parts, 0, "", input, env, mut ctx, mut out)?,
+        .Format { name, template } => {
+            if template is .Some(tid) {
+                let tn = prog.nodes[tid]
+                match tn {
+                    .Lit(tv) => {
+                        push_out(mut ctx, mut out, .Str(jq_to_string(tv)))
+                        return
+                    },
+                    .StringInterp(parts) => {
+                        eval_fmt_interp(prog, name, parts, 0, "", input, env, mut ctx, mut out)?
+                        return
+                    },
+                    _ => (),
+                }
+            }
+            push_out(mut ctx, mut out, .Str(jq_format(name, input)?))
+        },
+        .Field { expr, name, optional } => {
+            try {
+                let targets = eval_collect(prog, expr, input, env, mut ctx)?
+                for i in 0..targets.len() {
+                    let t = targets[i]
+                    match t {
+                        .Null => push_out(mut ctx, mut out, .Null),
+                        .Obj(m) => {
+                            let fv = m.get(name) catch { NotFound {} => .Null }
+                            push_out(mut ctx, mut out, fv)
+                        },
+                        _ => if !optional {
+                            fail err_runtime("Cannot index ${jq_type(t)} with string \"$name\"")
+                        },
+                    }
+                }
+            } catch {
+                e => {
+                    if !optional || (e.kind is .Halt) || (e.kind is .Break) {
+                        fail e
+                    }
+                },
+            }
+        },
+        .Index { expr, index, optional } => {
+            try {
+                let targets = eval_collect(prog, expr, input, env, mut ctx)?
+                for i in 0..targets.len() {
+                    let idxs = eval_collect(prog, index, input, env, mut ctx)?
+                    for j in 0..idxs.len() {
+                        try {
+                            let v = jq_index_value(targets[i], idxs[j])?
+                            push_out(mut ctx, mut out, v)
+                        } catch {
+                            e => if !optional || (e.kind is .Halt) || (e.kind is .Break) { fail e },
+                        }
+                    }
+                }
+            } catch {
+                e => if !optional || (e.kind is .Halt) || (e.kind is .Break) { fail e },
+            }
+        },
+        .Slice { expr, start, end, optional } => {
+            try {
+                let targets = eval_collect(prog, expr, input, env, mut ctx)?
+                let starts: Vec<Option<i64>> = Vec.new()
+                if start is .Some(sn) {
+                    let svs = eval_collect(prog, sn, input, env, mut ctx)?
+                    for i in 0..svs.len() {
+                        match svs[i] {
+                            .Null => starts.push(.None),
+                            .Num(n) => starts.push(.Some(n.to_i64())),
+                            _ => fail err_runtime("Start index must be a number"),
+                        }
+                    }
+                } else {
+                    starts.push(.None)
+                }
+                let ends: Vec<Option<i64>> = Vec.new()
+                if end is .Some(en) {
+                    let evs = eval_collect(prog, en, input, env, mut ctx)?
+                    for i in 0..evs.len() {
+                        match evs[i] {
+                            .Null => ends.push(.None),
+                            .Num(n) => ends.push(.Some(n.to_i64())),
+                            _ => fail err_runtime("End index must be a number"),
+                        }
+                    }
+                } else {
+                    ends.push(.None)
+                }
+                for ti in 0..targets.len() {
+                    for si in 0..starts.len() {
+                        for ei in 0..ends.len() {
+                            try {
+                                let v = jq_slice(targets[ti], starts[si], ends[ei])?
+                                push_out(mut ctx, mut out, v)
+                            } catch {
+                                e => if !optional || (e.kind is .Halt) || (e.kind is .Break) { fail e },
+                            }
+                        }
+                    }
+                }
+            } catch {
+                e => if !optional || (e.kind is .Halt) || (e.kind is .Break) { fail e },
+            }
+        },
+        .Iterate { expr, optional } => {
+            try {
+                let targets = eval_collect(prog, expr, input, env, mut ctx)?
+                for i in 0..targets.len() {
+                    let t = targets[i]
+                    match t {
+                        .Arr(xs) => {
+                            for j in 0..xs.len() {
+                                push_out(mut ctx, mut out, value_clone(xs[j]))
+                                if ctx.truncated { return }
+                            }
+                        },
+                        .Obj(m) => {
+                            let kv = m.keys_view()
+                            for j in 0..kv.len() {
+                                let v = m.get(kv[j]) catch { NotFound {} => .Null }
+                                push_out(mut ctx, mut out, v)
+                                if ctx.truncated { return }
+                            }
+                        },
+                        _ => if !optional {
+                            fail err_runtime("Cannot iterate over ${jq_type(t)} (${jq_short_dump(t)})")
+                        },
+                    }
+                }
+            } catch {
+                e => if !optional || (e.kind is .Halt) || (e.kind is .Break) { fail e },
+            }
+        },
+        .Optional(inner) => {
+            try {
+                eval_node(prog, inner, input, env, mut ctx, mut out)?
+            } catch {
+                e => if (e.kind is .Halt) || (e.kind is .Break) { fail e },
+            }
+        },
+        .Arr(body_opt) => {
+            if body_opt is .Some(bid) {
+                let items = eval_collect(prog, bid, input, env, mut ctx)?
+                push_out(mut ctx, mut out, .Arr(items))
+            } else {
+                push_out(mut ctx, mut out, .Arr(Vec.new()))
+            }
+        },
+        .Obj(entries) => {
+            // Note: we evaluate shorthand entries by building a synthetic key/val via eval_obj_entries
+            let acc: Map<str, Value> = Map.new()
+            eval_obj_entries(prog, entries, 0, input, env, mut ctx, acc, mut out)?
+        },
+        .Pipe { left, right } => {
+            let mids = eval_collect(prog, left, input, env, mut ctx)?
+            for i in 0..mids.len() {
+                eval_node(prog, right, mids[i], env, mut ctx, mut out)?
+                if ctx.truncated { return }
+            }
+        },
+        .Comma { left, right } => {
+            eval_node(prog, left, input, env, mut ctx, mut out)?
+            if !ctx.truncated {
+                eval_node(prog, right, input, env, mut ctx, mut out)?
+            }
+        },
+        .Neg(inner) => {
+            let vs = eval_collect(prog, inner, input, env, mut ctx)?
+            for i in 0..vs.len() {
+                let .Num(n) = vs[i] else {
+                    fail err_runtime("${jq_type(vs[i])} (${jq_short_dump(vs[i])}) cannot be negated")
+                }
+                push_out(mut ctx, mut out, .Num(-n))
+            }
+        },
+        .Binary { op, left, right } => {
+            if op == .Alt {
+                let lvs = eval_collect(prog, left, input, env, mut ctx)?
+                let emitted = false
+                for i in 0..lvs.len() {
+                    if jq_truthy(lvs[i]) {
+                        emitted = true
+                        push_out(mut ctx, mut out, value_clone(lvs[i]))
+                    }
+                }
+                if !emitted {
+                    eval_node(prog, right, input, env, mut ctx, mut out)?
+                }
+                return
+            }
+            if op == .Or {
+                let lvs = eval_collect(prog, left, input, env, mut ctx)?
+                for i in 0..lvs.len() {
+                    if jq_truthy(lvs[i]) {
+                        push_out(mut ctx, mut out, .Bool(true))
+                    } else {
+                        let rvs = eval_collect(prog, right, input, env, mut ctx)?
+                        for j in 0..rvs.len() {
+                            push_out(mut ctx, mut out, .Bool(jq_truthy(rvs[j])))
+                        }
+                    }
+                }
+                return
+            }
+            if op == .And {
+                let lvs = eval_collect(prog, left, input, env, mut ctx)?
+                for i in 0..lvs.len() {
+                    if !jq_truthy(lvs[i]) {
+                        push_out(mut ctx, mut out, .Bool(false))
+                    } else {
+                        let rvs = eval_collect(prog, right, input, env, mut ctx)?
+                        for j in 0..rvs.len() {
+                            push_out(mut ctx, mut out, .Bool(jq_truthy(rvs[j])))
+                        }
+                    }
+                }
+                return
+            }
+            let lvs = eval_collect(prog, left, input, env, mut ctx)?
+            let rvs = eval_collect(prog, right, input, env, mut ctx)?
+            for ri in 0..rvs.len() {
+                for li in 0..lvs.len() {
+                    let l = lvs[li]
+                    let r = rvs[ri]
+                    let res: Value = match op {
+                        .Add => jq_add(l, r)?,
+                        .Sub => jq_sub(l, r)?,
+                        .Mul => jq_mul(l, r)?,
+                        .Div => jq_div(l, r)?,
+                        .Mod => jq_mod(l, r)?,
+                        .Eq => .Bool(jq_equal(l, r)?),
+                        .Ne => .Bool(!jq_equal(l, r)?),
+                        .Lt => .Bool(jq_compare(l, r)? < 0),
+                        .Le => .Bool(jq_compare(l, r)? <= 0),
+                        .Gt => .Bool(jq_compare(l, r)? > 0),
+                        .Ge => .Bool(jq_compare(l, r)? >= 0),
+                        _ => .Null,
+                    }
+                    push_out(mut ctx, mut out, res)
+                }
+            }
+        },
+        .Assign { op, left, right } => {
+            let paths: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, left, input, env, mut ctx, [], mut paths)?
+            if op == .Set {
+                let rhs_vals = eval_collect(prog, right, input, env, mut ctx)?
+                for ri in 0..rhs_vals.len() {
+                    let curr = value_clone(input)
+                    for pi in 0..paths.len() {
+                        curr = jq_set_path(curr, paths[pi], 0, rhs_vals[ri])?
+                    }
+                    push_out(mut ctx, mut out, curr)
+                }
+                return
+            }
+            let curr = value_clone(input)
+            let to_del: Vec<Vec<PathSeg>> = Vec.new()
+            for pi in 0..paths.len() {
+                let old_val = jq_get_path(curr, paths[pi])?
+                if op == .Update {
+                    let nvs = eval_collect(prog, right, old_val, env, mut ctx)?
+                    if nvs.len() > 0 {
+                        curr = jq_set_path(curr, paths[pi], 0, nvs[0])?
+                    } else {
+                        to_del.push(clone_path(paths[pi]))
+                    }
+                } else {
+                    let rhs_vals = eval_collect(prog, right, input, env, mut ctx)?
+                    if rhs_vals.len() > 0 {
+                        let rhs = rhs_vals[0]
+                        let next_val: Value = match op {
+                            .AddAssign => jq_add(old_val, rhs)?,
+                            .SubAssign => jq_sub(old_val, rhs)?,
+                            .MulAssign => jq_mul(old_val, rhs)?,
+                            .DivAssign => jq_div(old_val, rhs)?,
+                            .ModAssign => jq_mod(old_val, rhs)?,
+                            .AltAssign => if jq_truthy(old_val) { old_val } else { value_clone(rhs) },
+                            _ => value_clone(rhs),
+                        }
+                        curr = jq_set_path(curr, paths[pi], 0, next_val)?
+                    }
+                }
+            }
+            if to_del.len() > 0 {
+                curr = jq_del_paths(curr, to_del)
+            }
+            push_out(mut ctx, mut out, curr)
+        },
+        .As { expr, pat_idxs, body } => {
+            let vals = eval_collect(prog, expr, input, env, mut ctx)?
+            for vi in 0..vals.len() {
+                let matched = false
+                let last_err: Option<JqErr> = .None
+                for pi in 0..pat_idxs.len() {
+                    let next_vars = clone_vars(env.vars)
+                    try {
+                        bind_pattern(prog, pat_idxs[pi], vals[vi], mut next_vars)?
+                        matched = true
+                        let next_env = Env { vars: next_vars, defs: clone_defs(env.defs) }
+                        eval_node(prog, body, input, next_env, mut ctx, mut out)?
+                        break
+                    } catch {
+                        e => {
+                            if (e.kind is .Halt) || (e.kind is .Break) { fail e }
+                            last_err = .Some(e)
+                        },
+                    }
+                }
+                if !matched {
+                    if last_err is .Some(err) { fail err }
+                }
+            }
+        },
+        .If { branches, else_node } => {
+            eval_if_branch(prog, branches, 0, else_node, input, env, mut ctx, mut out)?
+        },
+        .Try { body, catch_node } => {
+            try {
+                eval_node(prog, body, input, env, mut ctx, mut out)?
+            } catch {
+                e => {
+                    if (e.kind is .Halt) || (e.kind is .Break) { fail e }
+                    if catch_node is .Some(cn) {
+                        eval_node(prog, cn, e.val, env, mut ctx, mut out)?
+                    }
+                },
+            }
+        },
+        .Reduce { expr, pat_idx, init, update } => {
+            let inits = eval_collect(prog, init, input, env, mut ctx)?
+            let acc: Value = if inits.len() > 0 { value_clone(inits[0]) } else { .Null }
+            let items = eval_collect(prog, expr, input, env, mut ctx)?
+            for i in 0..items.len() {
+                let next_vars = clone_vars(env.vars)
+                bind_pattern(prog, pat_idx, items[i], mut next_vars)?
+                let next_env = Env { vars: next_vars, defs: clone_defs(env.defs) }
+                let us = eval_collect(prog, update, acc, next_env, mut ctx)?
+                if us.len() > 0 {
+                    acc = value_clone(us[us.len() - 1])
+                }
+            }
+            push_out(mut ctx, mut out, acc)
+        },
+        .Foreach { expr, pat_idx, init, update, extract } => {
+            let inits = eval_collect(prog, init, input, env, mut ctx)?
+            let acc: Value = if inits.len() > 0 { value_clone(inits[0]) } else { .Null }
+            let items = eval_collect(prog, expr, input, env, mut ctx)?
+            for i in 0..items.len() {
+                let next_vars = clone_vars(env.vars)
+                bind_pattern(prog, pat_idx, items[i], mut next_vars)?
+                let next_env = Env { vars: next_vars, defs: clone_defs(env.defs) }
+                let us = eval_collect(prog, update, acc, next_env, mut ctx)?
+                for ui in 0..us.len() {
+                    acc = value_clone(us[ui])
+                    if extract is .Some(en) {
+                        eval_node(prog, en, acc, next_env, mut ctx, mut out)?
+                    } else {
+                        push_out(mut ctx, mut out, value_clone(acc))
+                    }
+                }
+            }
+        },
+        .Label { name, body } => {
+            try {
+                eval_node(prog, body, input, env, mut ctx, mut out)?
+            } catch {
+                e => {
+                    if (e.kind is .Break) && e.label == name {
+                        return
+                    }
+                    fail e
+                },
+            }
+        },
+        .Break(name) => fail err_break(name),
+        .Def { name, params, body, rest } => {
+            let key = def_key(name, params.len())
+            let next_defs = clone_defs(env.defs)
+            let def_id = ctx.defs.len()
+            next_defs.insert(key, def_id)
+            let pclone: Vec<str> = Vec.with_capacity(params.len())
+            for i in 0..params.len() { pclone.push(params[i].clone()) }
+            ctx.defs.push(UserDef {
+                name: name.clone(),
+                params: pclone,
+                body: body,
+                vars: clone_vars(env.vars),
+                defs: clone_defs(next_defs),
+            })
+            let next_env = Env { vars: clone_vars(env.vars), defs: next_defs }
+            eval_node(prog, rest, input, next_env, mut ctx, mut out)?
+        },
+        .Call { name, args } => {
+            let key = def_key(name, args.len())
+            if env.defs.lookup(key) is .Some(def_id) {
+                let d_body = ctx.defs[def_id].body
+                let next_vars = clone_vars(ctx.defs[def_id].vars)
+                let next_defs = clone_defs(ctx.defs[def_id].defs)
+                let d_params: Vec<str> = Vec.new()
+                for i in 0..ctx.defs[def_id].params.len() {
+                    d_params.push(ctx.defs[def_id].params[i].clone())
+                }
+                let val_param_names: Vec<str> = Vec.new()
+                let val_param_args: Vec<u64> = Vec.new()
+                for i in 0..d_params.len() {
+                    let pname = d_params[i]
+                    if pname.starts_with("$") {
+                        val_param_names.push(pname[1..pname.len()].clone())
+                        val_param_args.push(args[i])
+                    } else {
+                        let ak = def_key(pname, 0)
+                        let aid = ctx.defs.len()
+                        next_defs.insert(ak, aid)
+                        ctx.defs.push(UserDef {
+                            name: pname.clone(),
+                            params: Vec.new(),
+                            body: args[i],
+                            vars: clone_vars(env.vars),
+                            defs: clone_defs(env.defs),
+                        })
+                    }
+                }
+                eval_user_call(prog, d_body, val_param_names, val_param_args, 0, input, env, next_vars, next_defs, mut ctx, mut out)?
+                return
+            }
+            eval_builtin(prog, name, args, input, env, mut ctx, mut out)?
+        },
+    }
+}
+
+fn eval_user_call(
+    prog: Program,
+    body: u64,
+    vnames: [str],
+    vargs: [u64],
+    idx: u64,
+    input: Value,
+    caller_env: Env,
+    cur_vars: Map<str, Value>,
+    fn_defs: Map<str, u64>,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if idx >= vnames.len() {
+        ctx.depth += 1
+        let res = try {
+            let fn_env = Env { vars: clone_vars(cur_vars), defs: clone_defs(fn_defs) }
+            eval_node(prog, body, input, fn_env, mut ctx, mut out)?
+        }
+        ctx.depth -= 1
+        res?
+        return
+    }
+    let vals = eval_collect(prog, vargs[idx], input, caller_env, mut ctx)?
+    for i in 0..vals.len() {
+        let nv = clone_vars(cur_vars)
+        nv.insert(vnames[idx].clone(), value_clone(vals[i]))
+        eval_user_call(prog, body, vnames, vargs, idx + 1, input, caller_env, nv, fn_defs, mut ctx, mut out)?
+    }
+}
+
+fn eval_obj_entries(
+    prog: Program,
+    entries: [ObjEntry],
+    idx: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    acc: Map<str, Value>,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if ctx.truncated { return }
+    if idx >= entries.len() {
+        push_out(mut ctx, mut out, .Obj(clone_vars(acc)))
+        return
+    }
+    match entries[idx] {
+        .Pair { key, value } => {
+            let ks = eval_collect(prog, key, input, env, mut ctx)?
+            for ki in 0..ks.len() {
+                let .Str(kstr) = ks[ki] else {
+                    fail err_runtime("Cannot use ${jq_type(ks[ki])} (${jq_short_dump(ks[ki])}) as object key")
+                }
+                let vs = eval_collect(prog, value, input, env, mut ctx)?
+                for vi in 0..vs.len() {
+                    let next = clone_vars(acc)
+                    next.insert(kstr.clone(), value_clone(vs[vi]))
+                    eval_obj_entries(prog, entries, idx + 1, input, env, mut ctx, next, mut out)?
+                }
+            }
+        },
+        .Shorthand(key) => {
+            let fv: Value = match input {
+                .Null => .Null,
+                .Obj(m) => m.get(key) catch { NotFound {} => .Null },
+                _ => fail err_runtime("Cannot index ${jq_type(input)} with string \"$key\""),
+            }
+            let next = clone_vars(acc)
+            next.insert(key.clone(), fv)
+            eval_obj_entries(prog, entries, idx + 1, input, env, mut ctx, next, mut out)?
+        },
+    }
+}
+
+fn eval_if_branch(
+    prog: Program,
+    branches: [IfBranch],
+    idx: u64,
+    else_node: u64,
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    if idx >= branches.len() {
+        eval_node(prog, else_node, input, env, mut ctx, mut out)?
+        return
+    }
+    let br = branches[idx]
+    let cs = eval_collect(prog, br.cond, input, env, mut ctx)?
+    for i in 0..cs.len() {
+        if jq_truthy(cs[i]) {
+            eval_node(prog, br.then_node, input, env, mut ctx, mut out)?
+        } else {
+            eval_if_branch(prog, branches, idx + 1, else_node, input, env, mut ctx, mut out)?
+        }
+    }
+}
+
+fn cmp_value_vecs(a: [Value], b: [Value]) -> i64 fails { JqErr } {
+    let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_l {
+        let c = jq_compare(a[i], b[i])?
+        if c != 0 { return c }
+    }
+    a.len().to_i64() - b.len().to_i64()
+}
+
+fn eq_value_vecs(a: [Value], b: [Value]) -> bool fails { JqErr } {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !jq_equal(a[i], b[i])? { return false }
+    }
+    true
+}
+
+fn sort_indices_by_keys(keys: [Vec<Value>]) -> Vec<u64> fails { JqErr } {
+    let order: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { order.push(i) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0 {
+            if cmp_value_vecs(keys[cur], keys[order[j - 1]])? < 0 {
+                order[j] = order[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+    }
+    order
+}
+
+fn flatten_arr(xs: [Value], depth: i64) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new()
+    for i in 0..xs.len() {
+        match xs[i] {
+            .Arr(sub) => {
+                if depth != 0 {
+                    let inner = flatten_arr(sub, depth - 1)
+                    for j in 0..inner.len() { out.push(value_clone(inner[j])) }
+                } else {
+                    out.push(value_clone(xs[i]))
+                }
+            },
+            _ => out.push(value_clone(xs[i])),
+        }
+    }
+    out
+}
+
+fn walk_value(prog: Program, fn_node: u64, val: Value, env: Env, mut ctx: EvalCtx) -> Value fails { JqErr } {
+    tick(mut ctx)?
+    let transformed: Value = match val {
+        .Arr(xs) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(walk_value(prog, fn_node, xs[i], env, mut ctx)?)
+            }
+            .Arr(out)
+        },
+        .Obj(m) => {
+            let out: Map<str, Value> = Map.new()
+            let kv = m.keys_view()
+            for i in 0..kv.len() {
+                let k = kv[i]
+                let v = m.get(k) catch { NotFound {} => .Null }
+                out.insert(k.clone(), walk_value(prog, fn_node, v, env, mut ctx)?)
+            }
+            .Obj(out)
+        },
+        _ => value_clone(val),
+    }
+    eval_single(prog, fn_node, transformed, env, mut ctx)?
+}
+
+fn gen_combinations(rows: [Value], idx: u64, acc: [Value], mut ctx: EvalCtx, mut out: Vec<Value>) fails { JqErr } {
+    if ctx.truncated { return }
+    if idx >= rows.len() {
+        push_out(mut ctx, mut out, .Arr(acc_clone(acc)))
+        return
+    }
+    let .Arr(row) = rows[idx] else { fail err_runtime("combinations expects array of arrays") }
+    for i in 0..row.len() {
+        let next = acc_clone(acc)
+        next.push(value_clone(row[i]))
+        gen_combinations(rows, idx + 1, next, mut ctx, mut out)?
+    }
+}
+
+fn acc_clone(xs: [Value]) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(value_clone(xs[i])) }
+    out
+}
+
+fn eval_builtin(
+    prog: Program,
+    name: str,
+    args: [u64],
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    let arity = args.len()
+    let sig = "$name/$arity"
+
+    match sig {
+        "not/0" => push_out(mut ctx, mut out, .Bool(!jq_truthy(input))),
+        "type/0" => push_out(mut ctx, mut out, .Str(jq_type(input).clone())),
+        "length/0" => push_out(mut ctx, mut out, .Num(jq_length(input)?)),
+        "utf8bytelength/0" => {
+            let .Str(s) = input else { fail err_runtime("${jq_type(input)} has no UTF-8 byte length") }
+            push_out(mut ctx, mut out, .Num(s.len().to_f64()))
+        },
+        "empty/0" => (),
+        "error/0" => fail err_runtime_val(value_clone(input)),
+        "error/1" => {
+            let m = eval_single(prog, args[0], input, env, mut ctx)?
+            fail err_runtime_val(m)
+        },
+        "halt/0" => fail err_halt("", 0),
+        "halt_error/0" => fail err_halt(jq_to_string(input), 5),
+        "halt_error/1" => {
+            let code_v = eval_single(prog, args[0], input, env, mut ctx)?
+            let code: u8 = if code_v is .Num(n) { n.to_u8() } else { 5 }
+            fail err_halt(jq_to_string(input), code)
+        },
+        "debug/0" => {
+            ctx.stderr.push("[\"DEBUG:\",${json_dump_compact(input, false)}]")
+            push_out(mut ctx, mut out, value_clone(input))
+        },
+        "debug/1" => {
+            let ms = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..ms.len() {
+                ctx.stderr.push("[\"DEBUG:\",${json_dump_compact(ms[i], false)}]")
+            }
+            push_out(mut ctx, mut out, value_clone(input))
+        },
+        "env/0" => push_out(mut ctx, mut out, .Obj(Map.new())),
+
+        // Type selectors
+        "arrays/0" => if input is .Arr(_) { push_out(mut ctx, mut out, value_clone(input)) },
+        "objects/0" => if input is .Obj(_) { push_out(mut ctx, mut out, value_clone(input)) },
+        "iterables/0" => if (input is .Arr(_)) || (input is .Obj(_)) { push_out(mut ctx, mut out, value_clone(input)) },
+        "booleans/0" => if input is .Bool(_) { push_out(mut ctx, mut out, value_clone(input)) },
+        "numbers/0" => if input is .Num(_) { push_out(mut ctx, mut out, value_clone(input)) },
+        "strings/0" => if input is .Str(_) { push_out(mut ctx, mut out, value_clone(input)) },
+        "nulls/0" => if input is .Null { push_out(mut ctx, mut out, .Null) },
+        "values/0" => if !(input is .Null) { push_out(mut ctx, mut out, value_clone(input)) },
+        "scalars/0" => if !(input is .Arr(_)) && !(input is .Obj(_)) { push_out(mut ctx, mut out, value_clone(input)) },
+        "normals/0" => if input is .Num(n) { if std.f64.is_finite(n) && n != 0.0 { push_out(mut ctx, mut out, .Num(n)) } },
+        "finites/0" => if input is .Num(n) { if std.f64.is_finite(n) { push_out(mut ctx, mut out, .Num(n)) } },
+
+        // Core
+        "select/1" => {
+            let cs = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..cs.len() {
+                if jq_truthy(cs[i]) { push_out(mut ctx, mut out, value_clone(input)) }
+            }
+        },
+        "map/1" => match input {
+            .Arr(xs) => {
+                let res: Vec<Value> = Vec.new()
+                for i in 0..xs.len() {
+                    let vs = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                    for j in 0..vs.len() { res.push(value_clone(vs[j])) }
+                }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            .Obj(m) => {
+                let res: Map<str, Value> = Map.new()
+                let kv = m.keys_view()
+                for i in 0..kv.len() {
+                    let k = kv[i]
+                    let v = m.get(k) catch { NotFound {} => .Null }
+                    let vs = eval_collect(prog, args[0], v, env, mut ctx)?
+                    if vs.len() > 0 { res.insert(k.clone(), value_clone(vs[0])) }
+                }
+                push_out(mut ctx, mut out, .Obj(res))
+            },
+            _ => fail err_runtime("Cannot iterate over ${jq_type(input)} (${jq_short_dump(input)})"),
+        },
+        "map_values/1" => match input {
+            .Arr(xs) => {
+                let res: Vec<Value> = Vec.new()
+                for i in 0..xs.len() {
+                    let vs = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                    if vs.len() > 0 { res.push(value_clone(vs[0])) }
+                }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            .Obj(m) => {
+                let res: Map<str, Value> = Map.new()
+                let kv = m.keys_view()
+                for i in 0..kv.len() {
+                    let k = kv[i]
+                    let v = m.get(k) catch { NotFound {} => .Null }
+                    let vs = eval_collect(prog, args[0], v, env, mut ctx)?
+                    if vs.len() > 0 { res.insert(k.clone(), value_clone(vs[0])) }
+                }
+                push_out(mut ctx, mut out, .Obj(res))
+            },
+            _ => fail err_runtime("Cannot iterate over ${jq_type(input)} (${jq_short_dump(input)})"),
+        },
+        "keys/0" => match input {
+            .Arr(xs) => {
+                let res: Vec<Value> = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() { res.push(.Num(i.to_f64())) }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            .Obj(m) => {
+                let ks = obj_keys_sorted(m)
+                let res: Vec<Value> = Vec.with_capacity(ks.len())
+                for i in 0..ks.len() { res.push(.Str(ks[i].clone())) }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            _ => fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) has no keys"),
+        },
+        "keys_unsorted/0" => match input {
+            .Arr(xs) => {
+                let res: Vec<Value> = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() { res.push(.Num(i.to_f64())) }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            .Obj(m) => {
+                let kv = m.keys_view()
+                let res: Vec<Value> = Vec.with_capacity(kv.len())
+                for i in 0..kv.len() { res.push(.Str(kv[i].clone())) }
+                push_out(mut ctx, mut out, .Arr(res))
+            },
+            _ => fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) has no keys"),
+        },
+        "has/1" => {
+            let ks = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..ks.len() {
+                match input {
+                    .Obj(m) => {
+                        let .Str(k) = ks[i] else { fail err_runtime("Cannot check whether object has a ${jq_type(ks[i])} key") }
+                        push_out(mut ctx, mut out, .Bool(m.contains(k)))
+                    },
+                    .Arr(xs) => {
+                        let .Num(n) = ks[i] else { fail err_runtime("Cannot check whether array has a ${jq_type(ks[i])} key") }
+                        let idx = n.to_i64()
+                        push_out(mut ctx, mut out, .Bool(idx >= 0 && idx.to_u64() < xs.len()))
+                    },
+                    .Null => push_out(mut ctx, mut out, .Bool(false)),
+                    _ => fail err_runtime("Cannot check whether ${jq_type(input)} has a ${jq_type(ks[i])} key"),
+                }
+            }
+        },
+        "in/1" => {
+            let cs = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..cs.len() {
+                match cs[i] {
+                    .Obj(m) => {
+                        let .Str(k) = input else { fail err_runtime("Cannot check whether object has a ${jq_type(input)} key") }
+                        push_out(mut ctx, mut out, .Bool(m.contains(k)))
+                    },
+                    .Arr(xs) => {
+                        let .Num(n) = input else { fail err_runtime("Cannot check whether array has a ${jq_type(input)} key") }
+                        let idx = n.to_i64()
+                        push_out(mut ctx, mut out, .Bool(idx >= 0 && idx.to_u64() < xs.len()))
+                    },
+                    .Null => push_out(mut ctx, mut out, .Bool(false)),
+                    _ => fail err_runtime("Cannot check whether ${jq_type(cs[i])} has a ${jq_type(input)} key"),
+                }
+            }
+        },
+        "contains/1" => {
+            let os = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..os.len() { push_out(mut ctx, mut out, .Bool(jq_contains(input, os[i])?)) }
+        },
+        "inside/1" => {
+            let os = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..os.len() { push_out(mut ctx, mut out, .Bool(jq_contains(os[i], input)?)) }
+        },
+        "to_entries/0" => {
+            let .Obj(m) = input else { fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) has no entries") }
+            let kv = m.keys_view()
+            let res: Vec<Value> = Vec.with_capacity(kv.len())
+            for i in 0..kv.len() {
+                let k = kv[i]
+                let v = m.get(k) catch { NotFound {} => .Null }
+                let em: Map<str, Value> = Map.new()
+                em.insert("key", .Str(k.clone()))
+                em.insert("value", v)
+                res.push(.Obj(em))
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "from_entries/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let res: Map<str, Value> = Map.new()
+            for i in 0..xs.len() {
+                let .Obj(em) = xs[i] else { fail err_runtime("Cannot index non-object in from_entries") }
+                let kv = em.lookup("key") ?? em.lookup("Key") ?? em.lookup("name") ?? em.lookup("Name") ?? .Null
+                if kv is .Null { fail err_runtime("Entry missing key in from_entries") }
+                let kstr = jq_to_string(kv)
+                let vv: Value = if em.contains("value") {
+                    em.get("value") catch { NotFound {} => .Null }
+                } else if em.contains("Value") {
+                    em.get("Value") catch { NotFound {} => .Null }
+                } else {
+                    .Null
+                }
+                res.insert(kstr, vv)
+            }
+            push_out(mut ctx, mut out, .Obj(res))
+        },
+        "with_entries/1" => {
+            let .Obj(m) = input else { fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) has no entries") }
+            let res: Map<str, Value> = Map.new()
+            let kv = m.keys_view()
+            for i in 0..kv.len() {
+                let k = kv[i]
+                let v = m.get(k) catch { NotFound {} => .Null }
+                let em: Map<str, Value> = Map.new()
+                em.insert("key", .Str(k.clone()))
+                em.insert("value", v)
+                let mapped = eval_collect(prog, args[0], .Obj(em), env, mut ctx)?
+                for j in 0..mapped.len() {
+                    let .Obj(om) = mapped[j] else { fail err_runtime("with_entries filter must produce objects") }
+                    let okv = om.lookup("key") ?? om.lookup("Key") ?? om.lookup("name") ?? om.lookup("Name") ?? .Null
+                    if okv is .Null { fail err_runtime("Entry missing key in with_entries") }
+                    let ovv: Value = if om.contains("value") {
+                        om.get("value") catch { NotFound {} => .Null }
+                    } else if om.contains("Value") {
+                        om.get("Value") catch { NotFound {} => .Null }
+                    } else {
+                        .Null
+                    }
+                    res.insert(jq_to_string(okv), ovv)
+                }
+            }
+            push_out(mut ctx, mut out, .Obj(res))
+        },
+
+        // Paths
+        "path/1" => {
+            let ps: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, args[0], input, env, mut ctx, [], mut ps)?
+            for i in 0..ps.len() { push_out(mut ctx, mut out, path_to_value(ps[i])) }
+        },
+        "getpath/1" => {
+            let ps = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..ps.len() {
+                let p = value_to_path(ps[i])?
+                push_out(mut ctx, mut out, jq_get_path(input, p)?)
+            }
+        },
+        "setpath/2" => {
+            let ps = eval_collect(prog, args[0], input, env, mut ctx)?
+            let vs = eval_collect(prog, args[1], input, env, mut ctx)?
+            for i in 0..ps.len() {
+                let p = value_to_path(ps[i])?
+                for j in 0..vs.len() {
+                    push_out(mut ctx, mut out, jq_set_path(input, p, 0, vs[j])?)
+                }
+            }
+        },
+        "delpaths/1" => {
+            let pss = eval_collect(prog, args[0], input, env, mut ctx)?
+            for i in 0..pss.len() {
+                let .Arr(items) = pss[i] else { fail err_runtime("Paths must be an array") }
+                let paths: Vec<Vec<PathSeg>> = Vec.new()
+                for j in 0..items.len() { paths.push(value_to_path(items[j])?) }
+                push_out(mut ctx, mut out, jq_del_paths(input, paths))
+            }
+        },
+        "del/1" => {
+            let ps: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, args[0], input, env, mut ctx, [], mut ps)?
+            push_out(mut ctx, mut out, jq_del_paths(input, ps))
+        },
+        "paths/0" | "paths/1" => {
+            let all_p: Vec<Vec<PathSeg>> = Vec.new()
+            collect_walk_paths(input, [], mut ctx, mut all_p)?
+            for i in 0..all_p.len() {
+                let p = all_p[i]
+                if p.is_empty() { continue }
+                if arity == 0 {
+                    push_out(mut ctx, mut out, path_to_value(p))
+                } else {
+                    let v = jq_get_path(input, p)?
+                    let cs = eval_collect(prog, args[0], v, env, mut ctx)?
+                    for j in 0..cs.len() {
+                        if jq_truthy(cs[j]) {
+                            push_out(mut ctx, mut out, path_to_value(p))
+                            break
+                        }
+                    }
+                }
+            }
+        },
+        "leaf_paths/0" => {
+            let all_p: Vec<Vec<PathSeg>> = Vec.new()
+            collect_walk_paths(input, [], mut ctx, mut all_p)?
+            for i in 0..all_p.len() {
+                let p = all_p[i]
+                if p.is_empty() { continue }
+                let v = jq_get_path(input, p)?
+                if !(v is .Arr(_)) && !(v is .Obj(_)) {
+                    push_out(mut ctx, mut out, path_to_value(p))
+                }
+            }
+        },
+        "pick/1" => {
+            let ps: Vec<Vec<PathSeg>> = Vec.new()
+            collect_paths(prog, args[0], input, env, mut ctx, [], mut ps)?
+            let acc: Value = .Null
+            for i in 0..ps.len() {
+                let v = jq_get_path(input, ps[i])?
+                acc = jq_set_path(acc, ps[i], 0, v)?
+            }
+            push_out(mut ctx, mut out, acc)
+        },
+
+        // Array utilities
+        "add/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let acc: Value = .Null
+            for i in 0..xs.len() { acc = jq_add(acc, xs[i])? }
+            push_out(mut ctx, mut out, acc)
+        },
+        "add/1" => {
+            let xs = eval_collect(prog, args[0], input, env, mut ctx)?
+            let acc: Value = .Null
+            for i in 0..xs.len() { acc = jq_add(acc, xs[i])? }
+            push_out(mut ctx, mut out, acc)
+        },
+        "sort/0" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be sorted") }
+            let keys: Vec<Vec<Value>> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                let k: Vec<Value> = Vec.new()
+                k.push(value_clone(xs[i]))
+                keys.push(k)
+            }
+            let ord = sort_indices_by_keys(keys)?
+            let res: Vec<Value> = Vec.with_capacity(xs.len())
+            for i in 0..ord.len() { res.push(value_clone(xs[ord[i]])) }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "sort_by/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be sorted") }
+            let keys: Vec<Vec<Value>> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { keys.push(eval_collect(prog, args[0], xs[i], env, mut ctx)?) }
+            let ord = sort_indices_by_keys(keys)?
+            let res: Vec<Value> = Vec.with_capacity(xs.len())
+            for i in 0..ord.len() { res.push(value_clone(xs[ord[i]])) }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "group_by/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be grouped") }
+            if xs.is_empty() { push_out(mut ctx, mut out, .Arr(Vec.new())); return }
+            let keys: Vec<Vec<Value>> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { keys.push(eval_collect(prog, args[0], xs[i], env, mut ctx)?) }
+            let ord = sort_indices_by_keys(keys)?
+            let groups: Vec<Value> = Vec.new()
+            let cur: Vec<Value> = Vec.new()
+            cur.push(value_clone(xs[ord[0]]))
+            for i in 1..ord.len() {
+                if eq_value_vecs(keys[ord[i]], keys[ord[i - 1]])? {
+                    cur.push(value_clone(xs[ord[i]]))
+                } else {
+                    groups.push(.Arr(cur))
+                    cur = Vec.new()
+                    cur.push(value_clone(xs[ord[i]]))
+                }
+            }
+            groups.push(.Arr(cur))
+            push_out(mut ctx, mut out, .Arr(groups))
+        },
+        "unique/0" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be deduplicated") }
+            let keys: Vec<Vec<Value>> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                let k: Vec<Value> = Vec.new()
+                k.push(value_clone(xs[i]))
+                keys.push(k)
+            }
+            let ord = sort_indices_by_keys(keys)?
+            let res: Vec<Value> = Vec.new()
+            for i in 0..ord.len() {
+                if i == 0 || !eq_value_vecs(keys[ord[i]], keys[ord[i - 1]])? {
+                    res.push(value_clone(xs[ord[i]]))
+                }
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "unique_by/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be deduplicated") }
+            let keys: Vec<Vec<Value>> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { keys.push(eval_collect(prog, args[0], xs[i], env, mut ctx)?) }
+            let ord = sort_indices_by_keys(keys)?
+            let res: Vec<Value> = Vec.new()
+            for i in 0..ord.len() {
+                if i == 0 || !eq_value_vecs(keys[ord[i]], keys[ord[i - 1]])? {
+                    res.push(value_clone(xs[ord[i]]))
+                }
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "min/0" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot iterate") }
+            if xs.is_empty() { push_out(mut ctx, mut out, .Null); return }
+            let best = 0
+            for i in 1..xs.len() {
+                if jq_compare(xs[i], xs[best])? < 0 { best = i }
+            }
+            push_out(mut ctx, mut out, value_clone(xs[best]))
+        },
+        "max/0" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot iterate") }
+            if xs.is_empty() { push_out(mut ctx, mut out, .Null); return }
+            let best = 0
+            for i in 1..xs.len() {
+                if jq_compare(xs[i], xs[best])? > 0 { best = i }
+            }
+            push_out(mut ctx, mut out, value_clone(xs[best]))
+        },
+        "min_by/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot iterate") }
+            if xs.is_empty() { push_out(mut ctx, mut out, .Null); return }
+            let best = 0
+            let best_k = eval_collect(prog, args[0], xs[0], env, mut ctx)?
+            for i in 1..xs.len() {
+                let k = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                if cmp_value_vecs(k, best_k)? < 0 { best = i; best_k = k }
+            }
+            push_out(mut ctx, mut out, value_clone(xs[best]))
+        },
+        "max_by/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot iterate") }
+            if xs.is_empty() { push_out(mut ctx, mut out, .Null); return }
+            let best = 0
+            let best_k = eval_collect(prog, args[0], xs[0], env, mut ctx)?
+            for i in 1..xs.len() {
+                let k = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                if cmp_value_vecs(k, best_k)? > 0 { best = i; best_k = k }
+            }
+            push_out(mut ctx, mut out, value_clone(xs[best]))
+        },
+        "reverse/0" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be reversed") }
+            let res: Vec<Value> = Vec.with_capacity(xs.len())
+            let i = xs.len()
+            while i > 0 {
+                i -= 1
+                res.push(value_clone(xs[i]))
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "flatten/0" | "flatten/1" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let depth: i64 = if arity == 1 {
+                let dv = eval_single(prog, args[0], input, env, mut ctx)?
+                let .Num(n) = dv else { fail err_runtime("flatten depth must be a number") }
+                if n < 0.0 { fail err_runtime("flatten depth must not be negative") }
+                n.to_i64()
+            } else {
+                -1
+            }
+            push_out(mut ctx, mut out, .Arr(flatten_arr(xs, depth)))
+        },
+        "transpose/0" => {
+            let .Arr(rows) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let max_len: u64 = 0
+            for i in 0..rows.len() {
+                let .Arr(r) = rows[i] else { fail err_runtime("transpose expects an array of arrays") }
+                if r.len() > max_len { max_len = r.len() }
+            }
+            let res: Vec<Value> = Vec.with_capacity(max_len)
+            for c in 0..max_len {
+                let col: Vec<Value> = Vec.with_capacity(rows.len())
+                for r in 0..rows.len() {
+                    let .Arr(rv) = rows[r] else { col.push(.Null); continue }
+                    if c < rv.len() { col.push(value_clone(rv[c])) } else { col.push(.Null) }
+                }
+                res.push(.Arr(col))
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "bsearch/1" => {
+            let .Arr(xs) = input else { fail err_runtime("${jq_type(input)} cannot be searched") }
+            let ts = eval_collect(prog, args[0], input, env, mut ctx)?
+            for ti in 0..ts.len() {
+                let lo: i64 = 0
+                let hi: i64 = xs.len().to_i64() - 1
+                let found: i64 = -1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let c = jq_compare(xs[mid.to_u64()], ts[ti])?
+                    if c == 0 { found = mid; break }
+                    if c < 0 { lo = mid + 1 } else { hi = mid - 1 }
+                }
+                let ans = if found != -1 { found } else { -(lo + 1) }
+                push_out(mut ctx, mut out, .Num(ans.to_f64()))
+            }
+        },
+
+        // Generators / Iterators
+        "range/1" => {
+            let es = eval_collect(prog, args[0], input, env, mut ctx)?
+            for ei in 0..es.len() {
+                let .Num(en) = es[ei] else { fail err_runtime("range bound must be a number") }
+                let i: f64 = 0.0
+                while i < en {
+                    tick(mut ctx)?
+                    push_out(mut ctx, mut out, .Num(i))
+                    if ctx.truncated { return }
+                    i += 1.0
+                }
+            }
+        },
+        "range/2" => {
+            let fs = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ts = eval_collect(prog, args[1], input, env, mut ctx)?
+            for fi in 0..fs.len() {
+                for ti in 0..ts.len() {
+                    let .Num(a) = fs[fi] else { fail err_runtime("range bounds must be numbers") }
+                    let .Num(b) = ts[ti] else { fail err_runtime("range bounds must be numbers") }
+                    let i = a
+                    while i < b {
+                        tick(mut ctx)?
+                        push_out(mut ctx, mut out, .Num(i))
+                        if ctx.truncated { return }
+                        i += 1.0
+                    }
+                }
+            }
+        },
+        "range/3" => {
+            let fs = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ts = eval_collect(prog, args[1], input, env, mut ctx)?
+            let ss = eval_collect(prog, args[2], input, env, mut ctx)?
+            for fi in 0..fs.len() {
+                for ti in 0..ts.len() {
+                    for si in 0..ss.len() {
+                        let .Num(a) = fs[fi] else { fail err_runtime("range bounds must be numbers") }
+                        let .Num(b) = ts[ti] else { fail err_runtime("range bounds must be numbers") }
+                        let .Num(step) = ss[si] else { fail err_runtime("range bounds must be numbers") }
+                        if step == 0.0 { continue }
+                        let i = a
+                        if step > 0.0 {
+                            while i < b {
+                                tick(mut ctx)?
+                                push_out(mut ctx, mut out, .Num(i))
+                                if ctx.truncated { return }
+                                i += step
+                            }
+                        } else {
+                            while i > b {
+                                tick(mut ctx)?
+                                push_out(mut ctx, mut out, .Num(i))
+                                if ctx.truncated { return }
+                                i += step
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "first/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot index ${jq_type(input)} with number") }
+            push_out(mut ctx, mut out, if xs.len() > 0 { value_clone(xs[0]) } else { .Null })
+        },
+        "last/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot index ${jq_type(input)} with number") }
+            push_out(mut ctx, mut out, if xs.len() > 0 { value_clone(xs[xs.len() - 1]) } else { .Null })
+        },
+        "nth/1" => {
+            let n = eval_single(prog, args[0], input, env, mut ctx)?
+            push_out(mut ctx, mut out, jq_index_value(input, n)?)
+        },
+        "first/1" => {
+            let vs = eval_collect(prog, args[0], input, env, mut ctx)?
+            if vs.len() > 0 { push_out(mut ctx, mut out, value_clone(vs[0])) }
+        },
+        "last/1" => {
+            let vs = eval_collect(prog, args[0], input, env, mut ctx)?
+            if vs.len() > 0 { push_out(mut ctx, mut out, value_clone(vs[vs.len() - 1])) }
+        },
+        "nth/2" => {
+            let nv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Num(n) = nv else { fail err_runtime("nth index must be a number") }
+            if n < 0.0 { fail err_runtime("nth doesn't support negative indices") }
+            let vs = eval_collect(prog, args[1], input, env, mut ctx)?
+            let idx = n.to_u64()
+            if idx < vs.len() { push_out(mut ctx, mut out, value_clone(vs[idx])) }
+        },
+        "limit/2" => {
+            let nv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Num(n) = nv else { fail err_runtime("limit count must be a number") }
+            if n < 0.0 { fail err_runtime("limit doesn't support negative count") }
+            let max_c = n.to_u64()
+            let saved_max = ctx.max_outputs
+            let target_len = out.len() + max_c
+            if target_len < ctx.max_outputs { ctx.max_outputs = target_len }
+            let tmp: Vec<Value> = Vec.new()
+            let prev_t = ctx.truncated
+            ctx.max_outputs = max_c
+            ctx.truncated = false
+            eval_node(prog, args[1], input, env, mut ctx, mut tmp)?
+            ctx.max_outputs = saved_max
+            ctx.truncated = prev_t
+            for i in 0..tmp.len() { push_out(mut ctx, mut out, value_clone(tmp[i])) }
+        },
+        "skip/2" => {
+            let nv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Num(n) = nv else { fail err_runtime("skip count must be a number") }
+            if n < 0.0 { fail err_runtime("skip doesn't support negative count") }
+            let sk = n.to_u64()
+            let vs = eval_collect(prog, args[1], input, env, mut ctx)?
+            for i in sk..vs.len() { push_out(mut ctx, mut out, value_clone(vs[i])) }
+        },
+        "isempty/1" => {
+            let vs = eval_collect(prog, args[0], input, env, mut ctx)?
+            push_out(mut ctx, mut out, .Bool(vs.is_empty()))
+        },
+        "all/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let ok = true
+            for i in 0..xs.len() { if !jq_truthy(xs[i]) { ok = false; break } }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "any/0" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let ok = false
+            for i in 0..xs.len() { if jq_truthy(xs[i]) { ok = true; break } }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "all/1" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let ok = true
+            for i in 0..xs.len() {
+                let cs = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                for j in 0..cs.len() { if !jq_truthy(cs[j]) { ok = false; break } }
+                if !ok { break }
+            }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "any/1" => {
+            let .Arr(xs) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            let ok = false
+            for i in 0..xs.len() {
+                let cs = eval_collect(prog, args[0], xs[i], env, mut ctx)?
+                for j in 0..cs.len() { if jq_truthy(cs[j]) { ok = true; break } }
+                if ok { break }
+            }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "all/2" => {
+            let items = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ok = true
+            for i in 0..items.len() {
+                let cs = eval_collect(prog, args[1], items[i], env, mut ctx)?
+                for j in 0..cs.len() { if !jq_truthy(cs[j]) { ok = false; break } }
+                if !ok { break }
+            }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "any/2" => {
+            let items = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ok = false
+            for i in 0..items.len() {
+                let cs = eval_collect(prog, args[1], items[i], env, mut ctx)?
+                for j in 0..cs.len() { if jq_truthy(cs[j]) { ok = true; break } }
+                if ok { break }
+            }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "IN/1" => {
+            let vs = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ok = false
+            for i in 0..vs.len() { if jq_equal(vs[i], input)? { ok = true; break } }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "IN/2" => {
+            let srcs = eval_collect(prog, args[0], input, env, mut ctx)?
+            let ss = eval_collect(prog, args[1], input, env, mut ctx)?
+            let ok = false
+            for i in 0..srcs.len() {
+                for j in 0..ss.len() {
+                    if jq_equal(srcs[i], ss[j])? { ok = true; break }
+                }
+                if ok { break }
+            }
+            push_out(mut ctx, mut out, .Bool(ok))
+        },
+        "recurse/0" | "recurse/1" | "recurse/2" => {
+            eval_recurse(prog, args, input, env, mut ctx, mut out)?
+        },
+        "while/2" => {
+            let curr = value_clone(input)
+            loop () {
+                tick(mut ctx)?
+                let cs = eval_collect(prog, args[0], curr, env, mut ctx)?
+                let ok = false
+                for i in 0..cs.len() { if jq_truthy(cs[i]) { ok = true } }
+                if !ok { break }
+                push_out(mut ctx, mut out, value_clone(curr))
+                if ctx.truncated { break }
+                let ns = eval_collect(prog, args[1], curr, env, mut ctx)?
+                if ns.is_empty() { break }
+                curr = value_clone(ns[0])
+            }
+        },
+        "until/2" => {
+            let curr = value_clone(input)
+            loop () {
+                tick(mut ctx)?
+                let cs = eval_collect(prog, args[0], curr, env, mut ctx)?
+                let done = false
+                for i in 0..cs.len() { if jq_truthy(cs[i]) { done = true } }
+                if done {
+                    push_out(mut ctx, mut out, curr)
+                    break
+                }
+                let ns = eval_collect(prog, args[1], curr, env, mut ctx)?
+                if ns.is_empty() { break }
+                curr = value_clone(ns[0])
+            }
+        },
+        "repeat/1" => {
+            loop () {
+                tick(mut ctx)?
+                eval_node(prog, args[0], input, env, mut ctx, mut out)?
+                if ctx.truncated { break }
+            }
+        },
+        "walk/1" => push_out(mut ctx, mut out, walk_value(prog, args[0], input, env, mut ctx)?),
+        "combinations/0" => {
+            let .Arr(rows) = input else { fail err_runtime("Cannot iterate over ${jq_type(input)}") }
+            gen_combinations(rows, 0, [], mut ctx, mut out)?
+        },
+        "combinations/1" => {
+            let nv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Arr(xs) = input else { fail err_runtime("Invalid combinations input") }
+            let .Num(n) = nv else { fail err_runtime("Invalid combinations count") }
+            let count = if n < 0.0 { 0 } else { n.to_u64() }
+            let rows: Vec<Value> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let row: Vec<Value> = Vec.new()
+                for i in 0..xs.len() {
+                    row.push(value_clone(xs[i]))
+                }
+                rows.push(.Arr(row))
+            }
+            gen_combinations(rows, 0, [], mut ctx, mut out)?
+        },
+
+        // Indices
+        "indices/1" => {
+            let ns = eval_collect(prog, args[0], input, env, mut ctx)?
+            for ni in 0..ns.len() {
+                let needle = ns[ni]
+                match input {
+                    .Str(s) => {
+                        let .Str(pat) = needle else { push_out(mut ctx, mut out, jq_index_value(input, needle)?); continue }
+                        let res: Vec<Value> = Vec.new()
+                        if !pat.is_empty() {
+                            let from: u64 = 0
+                            while from < s.len() {
+                                let at = std.text.find_from(s, pat, from) catch { NotFound {} => break }
+                                res.push(.Num(str_char_len(s[0..at]).to_f64()))
+                                from = at + 1
+                            }
+                        }
+                        push_out(mut ctx, mut out, .Arr(res))
+                    },
+                    .Arr(xs) => {
+                        let res: Vec<Value> = Vec.new()
+                        match needle {
+                            .Arr(sub) => {
+                                if !sub.is_empty() && sub.len() <= xs.len() {
+                                    let lim = xs.len() - sub.len() + 1
+                                    for i in 0..lim {
+                                        let ok = true
+                                        for j in 0..sub.len() {
+                                            if !jq_equal(xs[i + j], sub[j])? { ok = false; break }
+                                        }
+                                        if ok { res.push(.Num(i.to_f64())) }
+                                    }
+                                }
+                            },
+                            _ => {
+                                for i in 0..xs.len() {
+                                    if jq_equal(xs[i], needle)? { res.push(.Num(i.to_f64())) }
+                                }
+                            },
+                        }
+                        push_out(mut ctx, mut out, .Arr(res))
+                    },
+                    _ => push_out(mut ctx, mut out, jq_index_value(input, needle)?),
+                }
+            }
+        },
+        "index/1" => {
+            let ns = eval_collect(prog, args[0], input, env, mut ctx)?
+            for ni in 0..ns.len() {
+                match input {
+                    .Str(s) => {
+                        if ns[ni] is .Str(pat) {
+                            let at_opt: Option<u64> = try { .Some(s.find(pat)?) } catch { NotFound {} => .None }
+                            if at_opt is .Some(at) {
+                                push_out(mut ctx, mut out, .Num(str_char_len(s[0..at]).to_f64()))
+                            } else {
+                                push_out(mut ctx, mut out, .Null)
+                            }
+                        } else {
+                            push_out(mut ctx, mut out, .Null)
+                        }
+                    },
+                    .Arr(xs) => {
+                        let found: Option<u64> = .None
+                        for i in 0..xs.len() {
+                            if jq_equal(xs[i], ns[ni])? { found = .Some(i); break }
+                        }
+                        if found is .Some(idx) {
+                            push_out(mut ctx, mut out, .Num(idx.to_f64()))
+                        } else {
+                            push_out(mut ctx, mut out, .Null)
+                        }
+                    },
+                    _ => push_out(mut ctx, mut out, .Null),
+                }
+            }
+        },
+        "rindex/1" => {
+            let ns = eval_collect(prog, args[0], input, env, mut ctx)?
+            for ni in 0..ns.len() {
+                match input {
+                    .Str(s) => {
+                        if ns[ni] is .Str(pat) {
+                            let at_opt: Option<u64> = try { .Some(std.text.rfind(s, pat)?) } catch { NotFound {} => .None }
+                            if at_opt is .Some(at) {
+                                push_out(mut ctx, mut out, .Num(str_char_len(s[0..at]).to_f64()))
+                            } else {
+                                push_out(mut ctx, mut out, .Null)
+                            }
+                        } else {
+                            push_out(mut ctx, mut out, .Null)
+                        }
+                    },
+                    .Arr(xs) => {
+                        let found: Option<u64> = .None
+                        let i = xs.len()
+                        while i > 0 {
+                            i -= 1
+                            if jq_equal(xs[i], ns[ni])? { found = .Some(i); break }
+                        }
+                        if found is .Some(idx) {
+                            push_out(mut ctx, mut out, .Num(idx.to_f64()))
+                        } else {
+                            push_out(mut ctx, mut out, .Null)
+                        }
+                    },
+                    _ => push_out(mut ctx, mut out, .Null),
+                }
+            }
+        },
+
+        // Strings & Regex
+        "tostring/0" => push_out(mut ctx, mut out, .Str(jq_to_string(input))),
+        "tonumber/0" => match input {
+            .Num(n) => push_out(mut ctx, mut out, .Num(n)),
+            .Str(s) => {
+                if s.trim().is_empty() || s.contains("\0") {
+                    fail err_runtime("string (${jq_short_dump(input)}) cannot be parsed as a number")
+                }
+                let n = std.num.parse_f64(s) catch {
+                    std.Malformed { .. } => fail err_runtime("string (${jq_short_dump(input)}) cannot be parsed as a number"),
+                }
+                push_out(mut ctx, mut out, .Num(n))
+            },
+            _ => fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) cannot be parsed as a number"),
+        },
+        "toboolean/0" => match input {
+            .Bool(b) => push_out(mut ctx, mut out, .Bool(b)),
+            .Str(s) => {
+                if s == "true" { push_out(mut ctx, mut out, .Bool(true)) }
+                else if s == "false" { push_out(mut ctx, mut out, .Bool(false)) }
+                else { fail err_runtime("string (${jq_short_dump(input)}) cannot be parsed as a boolean") }
+            },
+            _ => fail err_runtime("${jq_type(input)} (${jq_short_dump(input)}) cannot be parsed as a boolean"),
+        },
+        "tojson/0" => push_out(mut ctx, mut out, .Str(json_dump_compact(input, false))),
+        "fromjson/0" => {
+            let .Str(s) = input else { fail err_runtime("${jq_type(input)} only strings can be parsed") }
+            let vs = parse_json_stream(s)?
+            if vs.len() != 1 { fail err_runtime("Invalid JSON in fromjson") }
+            push_out(mut ctx, mut out, value_clone(vs[0]))
+        },
+        "ascii_downcase/0" => {
+            let .Str(s) = input else { fail err_runtime("${jq_type(input)} cannot be downcased") }
+            push_out(mut ctx, mut out, .Str(std.text.ascii_lower_str(s)))
+        },
+        "ascii_upcase/0" => {
+            let .Str(s) = input else { fail err_runtime("${jq_type(input)} cannot be upcased") }
+            push_out(mut ctx, mut out, .Str(std.text.ascii_upper_str(s)))
+        },
+        "trim/0" => {
+            let .Str(s) = input else { fail err_runtime("trim input must be a string") }
+            push_out(mut ctx, mut out, .Str(s.trim().clone()))
+        },
+        "ltrim/0" => {
+            let .Str(s) = input else { fail err_runtime("ltrim input must be a string") }
+            push_out(mut ctx, mut out, .Str(std.text.trim_start(s)))
+        },
+        "rtrim/0" => {
+            let .Str(s) = input else { fail err_runtime("rtrim input must be a string") }
+            push_out(mut ctx, mut out, .Str(std.text.trim_end(s)))
+        },
+        "ltrimstr/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            if input is .Str(s) && sv is .Str(p) {
+                let r = std.text.strip_prefix(s, p) catch { NotFound {} => s.clone() }
+                push_out(mut ctx, mut out, .Str(r))
+            } else {
+                push_out(mut ctx, mut out, value_clone(input))
+            }
+        },
+        "rtrimstr/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            if input is .Str(s) && sv is .Str(p) {
+                if !p.is_empty() {
+                    let r = std.text.strip_suffix(s, p) catch { NotFound {} => s.clone() }
+                    push_out(mut ctx, mut out, .Str(r))
+                } else {
+                    push_out(mut ctx, mut out, .Str(s.clone()))
+                }
+            } else {
+                push_out(mut ctx, mut out, value_clone(input))
+            }
+        },
+        "trimstr/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            if input is .Str(s) && sv is .Str(p) {
+                if !p.is_empty() {
+                    let r1 = std.text.strip_prefix(s, p) catch { NotFound {} => s.clone() }
+                    let r2 = std.text.strip_suffix(r1, p) catch { NotFound {} => r1 }
+                    push_out(mut ctx, mut out, .Str(r2))
+                } else {
+                    push_out(mut ctx, mut out, .Str(s.clone()))
+                }
+            } else {
+                push_out(mut ctx, mut out, value_clone(input))
+            }
+        },
+        "startswith/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(s) = input else { fail err_runtime("startswith() requires string inputs") }
+            let .Str(p) = sv else { fail err_runtime("startswith() requires string inputs") }
+            push_out(mut ctx, mut out, .Bool(s.starts_with(p)))
+        },
+        "endswith/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(s) = input else { fail err_runtime("endswith() requires string inputs") }
+            let .Str(p) = sv else { fail err_runtime("endswith() requires string inputs") }
+            push_out(mut ctx, mut out, .Bool(s.ends_with(p)))
+        },
+        "explode/0" => {
+            let .Str(s) = input else { fail err_runtime("explode input must be a string") }
+            let res: Vec<Value> = Vec.new()
+            let i: u64 = 0
+            while i < s.len() {
+                let dec = std.text.decode_char_bounded(s, i, s.len())
+                res.push(.Num(dec.c.to_f64()))
+                i += if dec.len > 0 { dec.len } else { 1 }
+            }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "implode/0" => {
+            let .Arr(xs) = input else { fail err_runtime("implode input must be an array") }
+            let s = ""
+            for i in 0..xs.len() {
+                let .Num(n) = xs[i] else { fail err_runtime("implode array must contain valid code points") }
+                if n < 0.0 || n > 1114111.0 { fail err_runtime("implode array must contain valid code points") }
+                std.text.push_scalar(mut s, n.to_u32())
+            }
+            push_out(mut ctx, mut out, .Str(s))
+        },
+        "split/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(s) = input else { fail err_runtime("split input and separator must be strings") }
+            let .Str(sep) = sv else { fail err_runtime("split input and separator must be strings") }
+            let parts = s.split(sep)
+            let res: Vec<Value> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() { res.push(.Str(parts[i].clone())) }
+            push_out(mut ctx, mut out, .Arr(res))
+        },
+        "split/2" | "splits/1" | "splits/2" => {
+            let .Str(s) = input else { fail err_runtime("$name requires string input") }
+            let re_v = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(re) = re_v else { fail err_runtime("$name regex must be a string") }
+            let fl = if arity == 2 {
+                let fv = eval_single(prog, args[1], input, env, mut ctx)?
+                if fv is .Str(fs) { fs.clone() } else { "" }
+            } else { "" }
+            let matches = jq_match_all(s, re, "${fl}g")?
+            let offs = str_codepoint_offsets(s)
+            let prev: u64 = 0
+            let parts: Vec<Value> = Vec.new()
+            for i in 0..matches.len() {
+                let .Obj(mo) = matches[i] else { continue }
+                let of_v = mo.get("offset") catch { NotFound {} => .Num(0.0) }
+                let of_f = if of_v is .Num(x) { x } else { 0.0 }
+                let ln_v = mo.get("length") catch { NotFound {} => .Num(0.0) }
+                let ln_f = if ln_v is .Num(x) { x } else { 0.0 }
+                let m_start = of_f.to_u64()
+                let m_end = m_start + ln_f.to_u64()
+                let b0 = if prev < offs.len() { offs[prev] } else { s.len() }
+                let b1 = if m_start < offs.len() { offs[m_start] } else { s.len() }
+                let piece = s[b0..b1].clone()
+                if name == "split" { parts.push(.Str(piece)) } else { push_out(mut ctx, mut out, .Str(piece)) }
+                prev = m_end
+            }
+            let b_tail = if prev < offs.len() { offs[prev] } else { s.len() }
+            let tail = s[b_tail..s.len()].clone()
+            if name == "split" {
+                parts.push(.Str(tail))
+                push_out(mut ctx, mut out, .Arr(parts))
+            } else {
+                push_out(mut ctx, mut out, .Str(tail))
+            }
+        },
+        "join/1" => {
+            let sv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(sep) = sv else { fail err_runtime("join separator must be a string") }
+            let parts: Vec<str> = Vec.new()
+            match input {
+                .Arr(xs) => {
+                    for i in 0..xs.len() {
+                        match xs[i] {
+                            .Null => parts.push(""),
+                            .Bool(b) => parts.push(if b { "true" } else { "false" }),
+                            .Num(n) => parts.push(format_number(n)),
+                            .Str(s) => parts.push(s.clone()),
+                            other => fail err_runtime("${jq_type(other)} (${jq_short_dump(other)}) cannot be joined"),
+                        }
+                    }
+                },
+                .Obj(m) => {
+                    let kv = m.keys_view()
+                    for i in 0..kv.len() {
+                        let v = m.get(kv[i]) catch { NotFound {} => .Null }
+                        match v {
+                            .Null => parts.push(""),
+                            .Bool(b) => parts.push(if b { "true" } else { "false" }),
+                            .Num(n) => parts.push(format_number(n)),
+                            .Str(s) => parts.push(s.clone()),
+                            other => fail err_runtime("${jq_type(other)} (${jq_short_dump(other)}) cannot be joined"),
+                        }
+                    }
+                },
+                _ => fail err_runtime("Cannot iterate over ${jq_type(input)}"),
+            }
+            push_out(mut ctx, mut out, .Str(std.text.join(parts, sep)))
+        },
+        "test/1" | "test/2" => {
+            let .Str(s) = input else { fail err_runtime("test() requires string input") }
+            let (pat, fl) = extract_regex_args(prog, args, input, env, mut ctx)?
+            let ms = jq_match_all(s, pat, fl)?
+            push_out(mut ctx, mut out, .Bool(ms.len() > 0))
+        },
+        "match/1" | "match/2" => {
+            let .Str(s) = input else { fail err_runtime("match() requires string input") }
+            let (pat, fl) = extract_regex_args(prog, args, input, env, mut ctx)?
+            let ms = jq_match_all(s, pat, fl)?
+            for i in 0..ms.len() { push_out(mut ctx, mut out, value_clone(ms[i])) }
+        },
+        "capture/1" | "capture/2" => {
+            let .Str(s) = input else { fail err_runtime("capture() requires string input") }
+            let (pat, fl) = extract_regex_args(prog, args, input, env, mut ctx)?
+            let ms = jq_match_all(s, pat, fl)?
+            for i in 0..ms.len() {
+                let .Obj(mo) = ms[i] else { continue }
+                let cap_obj: Map<str, Value> = Map.new()
+                let caps_v = mo.get("captures") catch { NotFound {} => .Arr(Vec.new()) }
+                if caps_v is .Arr(caps) {
+                    for j in 0..caps.len() {
+                        if caps[j] is .Obj(cm) {
+                            let nm = cm.get("name") catch { NotFound {} => .Null }
+                            let st = cm.get("string") catch { NotFound {} => .Null }
+                            if nm is .Str(nstr) { cap_obj.insert(nstr.clone(), st) }
+                        }
+                    }
+                }
+                push_out(mut ctx, mut out, .Obj(cap_obj))
+            }
+        },
+        "scan/1" | "scan/2" => {
+            let .Str(s) = input else { fail err_runtime("scan() requires string input") }
+            let re_v = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(re) = re_v else { fail err_runtime("scan() regex must be a string") }
+            let fl = if arity == 2 {
+                let fv = eval_single(prog, args[1], input, env, mut ctx)?
+                if fv is .Str(fs) { fs.clone() } else { "" }
+            } else { "" }
+            let ms = jq_match_all(s, re, "g$fl")?
+            for i in 0..ms.len() {
+                let .Obj(mo) = ms[i] else { continue }
+                let caps_v = mo.get("captures") catch { NotFound {} => .Arr(Vec.new()) }
+                if caps_v is .Arr(caps) {
+                    if caps.len() > 0 {
+                        let arr: Vec<Value> = Vec.with_capacity(caps.len())
+                        for j in 0..caps.len() {
+                            if caps[j] is .Obj(cm) {
+                                arr.push(cm.get("string") catch { NotFound {} => .Null })
+                            }
+                        }
+                        push_out(mut ctx, mut out, .Arr(arr))
+                    } else {
+                        push_out(mut ctx, mut out, mo.get("string") catch { NotFound {} => .Str("") })
+                    }
+                }
+            }
+        },
+        "sub/2" | "sub/3" | "gsub/2" | "gsub/3" => {
+            let .Str(s) = input else { fail err_runtime("$name() requires string input") }
+            let re_v = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(re) = re_v else { fail err_runtime("$name() regex must be a string") }
+            let raw_fl = if arity == 3 {
+                let fv = eval_single(prog, args[2], input, env, mut ctx)?
+                if fv is .Str(fs) { fs.clone() } else { "" }
+            } else { "" }
+            let fl = if name == "gsub" { "${raw_fl}g" } else { raw_fl }
+            let ms = jq_match_all(s, re, fl)?
+            if ms.is_empty() { push_out(mut ctx, mut out, .Str(s.clone())); return }
+            let offs = str_codepoint_offsets(s)
+            let res = ""
+            let prev: u64 = 0
+            for i in 0..ms.len() {
+                let .Obj(mo) = ms[i] else { continue }
+                let of_v = mo.get("offset") catch { NotFound {} => .Num(0.0) }
+                let of_f = if of_v is .Num(x) { x } else { 0.0 }
+                let ln_v = mo.get("length") catch { NotFound {} => .Num(0.0) }
+                let ln_f = if ln_v is .Num(x) { x } else { 0.0 }
+                let m_start = of_f.to_u64()
+                let m_end = m_start + ln_f.to_u64()
+                let cap_obj: Map<str, Value> = Map.new()
+                let caps_v = mo.get("captures") catch { NotFound {} => .Arr(Vec.new()) }
+                if caps_v is .Arr(caps) {
+                    for j in 0..caps.len() {
+                        if caps[j] is .Obj(cm) {
+                            let nm = cm.get("name") catch { NotFound {} => .Null }
+                            let st = cm.get("string") catch { NotFound {} => .Null }
+                            if nm is .Str(nstr) { cap_obj.insert(nstr.clone(), st) }
+                        }
+                    }
+                }
+                let repl = eval_single(prog, args[1], .Obj(cap_obj), env, mut ctx)?
+                let b0 = if prev < offs.len() { offs[prev] } else { s.len() }
+                let b1 = if m_start < offs.len() { offs[m_start] } else { s.len() }
+                res.push(s[b0..b1])
+                res.push(jq_to_string(repl))
+                prev = m_end
+            }
+            let b_tail = if prev < offs.len() { offs[prev] } else { s.len() }
+            res.push(s[b_tail..s.len()])
+            push_out(mut ctx, mut out, .Str(res))
+        },
+
+        // Math
+        "abs/0" | "fabs/0" => {
+            let .Num(n) = input else { fail err_runtime("${jq_type(input)} is not a number") }
+            push_out(mut ctx, mut out, .Num(std.f64.abs(n)))
+        },
+        "floor/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.floor(n))) },
+        "ceil/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.ceil(n))) },
+        "round/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.round(n))) },
+        "trunc/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.trunc(n))) },
+        "sqrt/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.sqrt(n))) },
+        "sin/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.sin(n))) },
+        "cos/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.cos(n))) },
+        "tan/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.tan(n))) },
+        "asin/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.asin(n))) },
+        "acos/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.acos(n))) },
+        "atan/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.atan(n))) },
+        "exp/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.exp(n))) },
+        "exp2/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.exp2(n))) },
+        "log/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.ln(n))) },
+        "log2/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.log2(n))) },
+        "log10/0" => { let .Num(n) = input else { fail err_runtime("expected number") }; push_out(mut ctx, mut out, .Num(std.f64.log10(n))) },
+        "pow/2" => {
+            let .Num(a) = eval_single(prog, args[0], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            let .Num(b) = eval_single(prog, args[1], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            push_out(mut ctx, mut out, .Num(std.f64.pow(a, b)))
+        },
+        "atan2/2" => {
+            let .Num(a) = eval_single(prog, args[0], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            let .Num(b) = eval_single(prog, args[1], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            push_out(mut ctx, mut out, .Num(std.f64.atan2(a, b)))
+        },
+        "fmod/2" | "remainder/2" => {
+            let .Num(a) = eval_single(prog, args[0], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            let .Num(b) = eval_single(prog, args[1], input, env, mut ctx)? else { fail err_runtime("expected number") }
+            let r = if name == "fmod" { a % b } else { a - std.f64.round(a / b) * b }
+            push_out(mut ctx, mut out, .Num(r))
+        },
+        "isnan/0" => push_out(mut ctx, mut out, .Bool(if input is .Num(n) { std.f64.is_nan(n) } else { false })),
+        "isinfinite/0" => push_out(mut ctx, mut out, .Bool(if input is .Num(n) { std.f64.is_infinite(n) } else { false })),
+        "isfinite/0" => push_out(mut ctx, mut out, .Bool(if input is .Num(n) { std.f64.is_finite(n) } else { false })),
+        "isnormal/0" => push_out(mut ctx, mut out, .Bool(if input is .Num(n) { std.f64.is_finite(n) && n != 0.0 } else { false })),
+        "infinite/0" => push_out(mut ctx, mut out, .Num(std.f64.INFINITY)),
+        "nan/0" => push_out(mut ctx, mut out, .Num(std.f64.NAN)),
+
+        // Date / Time (note: `now/0` needs Clock — see PORT_GAPS.md for pure eval fallback)
+        "now/0" => fail err_runtime("now/0 requires Clock capability (see PORT_GAPS.md)"),
+        "fromdate/0" | "fromdateiso8601/0" => {
+            let .Str(s) = input else { fail err_runtime("fromdateiso8601 requires a string") }
+            push_out(mut ctx, mut out, .Num(jq_fromdate_iso(s)?))
+        },
+        "todate/0" | "todateiso8601/0" => {
+            let .Num(n) = input else { fail err_runtime("todateiso8601 requires a number") }
+            push_out(mut ctx, mut out, .Str(jq_todate_iso(n)?))
+        },
+        "gmtime/0" | "localtime/0" => {
+            let .Num(n) = input else { fail err_runtime("$name requires a number") }
+            push_out(mut ctx, mut out, jq_gmtime(n))
+        },
+        "mktime/0" => {
+            let .Arr(xs) = input else { fail err_runtime("mktime requires broken-down time array") }
+            push_out(mut ctx, mut out, .Num(jq_mktime(xs)?))
+        },
+        "strftime/1" | "strflocaltime/1" => {
+            let fv = eval_single(prog, args[0], input, env, mut ctx)?
+            let .Str(fmt) = fv else { fail err_runtime("$name format must be a string") }
+            let sec: f64 = match input {
+                .Num(n) => n,
+                .Arr(xs) => jq_mktime(xs)?,
+                _ => fail err_runtime("$name requires timestamp or broken-down time array"),
+            }
+            push_out(mut ctx, mut out, .Str(jq_strftime(sec, fmt)))
+        },
+
+        // Streaming
+        "tostream/0" => {
+            let evs = to_stream_events(input, [], mut ctx)?
+            for i in 0..evs.len() { push_out(mut ctx, mut out, value_clone(evs[i])) }
+        },
+
+        _ => fail err_runtime("$name/$arity is not defined"),
+    }
+}
+
+fn eval_recurse(
+    prog: Program,
+    args: [u64],
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+    mut out: Vec<Value>,
+) fails { JqErr } {
+    tick(mut ctx)?
+    push_out(mut ctx, mut out, value_clone(input))
+    if ctx.truncated { return }
+    let nexts: Vec<Value> = Vec.new()
+    if args.len() == 0 {
+        match input {
+            .Arr(xs) => { for i in 0..xs.len() { nexts.push(value_clone(xs[i])) } },
+            .Obj(m) => {
+                let kv = m.keys_view()
+                for i in 0..kv.len() { nexts.push(m.get(kv[i]) catch { NotFound {} => .Null }) }
+            },
+            _ => (),
+        }
+    } else {
+        eval_node(prog, args[0], input, env, mut ctx, mut nexts)?
+    }
+    for i in 0..nexts.len() {
+        if args.len() >= 2 {
+            let cs = eval_collect(prog, args[1], nexts[i], env, mut ctx)?
+            let ok = false
+            for j in 0..cs.len() { if jq_truthy(cs[j]) { ok = true } }
+            if !ok { continue }
+        }
+        eval_recurse(prog, args, nexts[i], env, mut ctx, mut out)?
+        if ctx.truncated { return }
+    }
+}
+
+fn extract_regex_args(
+    prog: Program,
+    args: [u64],
+    input: Value,
+    env: Env,
+    mut ctx: EvalCtx,
+) -> (str, str) fails { JqErr } {
+    let re_v = eval_single(prog, args[0], input, env, mut ctx)?
+    let fl_arg: Value = if args.len() == 2 {
+        eval_single(prog, args[1], input, env, mut ctx)?
+    } else {
+        .Null
+    }
+    match re_v {
+        .Str(p) => {
+            let f = if fl_arg is .Str(fs) { fs.clone() } else { "" }
+            (p.clone(), f)
+        },
+        .Arr(xs) => {
+            if xs.is_empty() { fail err_runtime("Regex array must not be empty") }
+            let .Str(p) = xs[0] else { fail err_runtime("Regex must be a string") }
+            let f = if xs.len() > 1 {
+                if xs[1] is .Str(fs) { fs.clone() } else { "" }
+            } else { "" }
+            (p.clone(), f)
+        },
+        _ => fail err_runtime("Regex must be a string or array"),
+    }
+}
+
+pub fn to_stream_events(val: Value, prefix: [PathSeg], mut ctx: EvalCtx) -> Vec<Value> fails { JqErr } {
+    tick(mut ctx)?
+    let out: Vec<Value> = Vec.new()
+    match val {
+        .Arr(xs) => {
+            if xs.is_empty() {
+                let ev: Vec<Value> = Vec.new()
+                ev.push(path_to_value(prefix))
+                ev.push(.Arr(Vec.new()))
+                out.push(.Arr(ev))
+            } else {
+                for i in 0..xs.len() {
+                    let np = clone_path(prefix)
+                    np.push(.Idx(i.to_i64()))
+                    let sub = to_stream_events(xs[i], np, mut ctx)?
+                    for j in 0..sub.len() { out.push(value_clone(sub[j])) }
+                }
+                let ep = clone_path(prefix)
+                ep.push(.Idx((xs.len() - 1).to_i64()))
+                let ev: Vec<Value> = Vec.new()
+                ev.push(path_to_value(ep))
+                out.push(.Arr(ev))
+            }
+        },
+        .Obj(m) => {
+            if m.len() == 0 {
+                let ev: Vec<Value> = Vec.new()
+                ev.push(path_to_value(prefix))
+                ev.push(.Obj(Map.new()))
+                out.push(.Arr(ev))
+            } else {
+                let kv = m.keys_view()
+                for i in 0..kv.len() {
+                    let k = kv[i]
+                    let v = m.get(k) catch { NotFound {} => .Null }
+                    let np = clone_path(prefix)
+                    np.push(.Key(k.clone()))
+                    let sub = to_stream_events(v, np, mut ctx)?
+                    for j in 0..sub.len() { out.push(value_clone(sub[j])) }
+                }
+                let ep = clone_path(prefix)
+                ep.push(.Key(kv[kv.len() - 1].clone()))
+                let ev: Vec<Value> = Vec.new()
+                ev.push(path_to_value(ep))
+                out.push(.Arr(ev))
+            }
+        },
+        _ => {
+            let ev: Vec<Value> = Vec.new()
+            ev.push(path_to_value(prefix))
+            ev.push(value_clone(val))
+            out.push(.Arr(ev))
+        },
+    }
+    out
+}

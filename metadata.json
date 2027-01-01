@@ -1,0 +1,5 @@
+{
+  "name": "jq Playground",
+  "description": "Interactive web-based jq 1.8.2 JSON processor with full filter evaluation, CLI flag emulation, tutorial, and searchable cheat sheet.",
+  "requestFramePermissions": []
+}

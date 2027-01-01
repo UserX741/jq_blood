@@ -1,0 +1,188 @@
+namespace jq_blood
+
+struct ParsedCli {
+    opts: Options,
+    filter: str,
+    files: Vec<str>,
+    has_filter: bool,
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let b = std.bytes.of_str(s)
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 {
+            return .None
+        }
+        acc = acc * 10 + (c - 48).to_u64()
+    }
+    .Some(acc)
+}
+
+fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
+    let opts = default_options()
+    let filter: str = ""
+    let has_filter = false
+    let files: Vec<str> = Vec.new()
+    let after_dd = false
+    let i: u64 = 0
+
+    while i < args.len() {
+        let a = args[i]
+        if after_dd {
+            if !has_filter {
+                filter = a.clone()
+                has_filter = true
+            } else {
+                files.push(a.clone())
+            }
+            i += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if a == "-n" || a == "--null-input" {
+            opts.null_input = true
+        } else if a == "-R" || a == "--raw-input" {
+            opts.raw_input = true
+        } else if a == "-s" || a == "--slurp" {
+            opts.slurp = true
+        } else if a == "-c" || a == "--compact-output" {
+            opts.compact = true
+        } else if a == "-r" || a == "--raw-output" {
+            opts.raw_output = true
+        } else if a == "-j" || a == "--join-output" {
+            opts.join_output = true
+        } else if a == "-S" || a == "--sort-keys" {
+            opts.sort_keys = true
+        } else if a == "-a" || a == "--ascii-output" {
+            opts.ascii_output = true
+        } else if a == "-e" || a == "--exit-status" {
+            opts.exit_status = true
+        } else if a == "-C" || a == "--color-output" {
+            opts.color_output = true
+        } else if a == "-M" || a == "--monochrome-output" {
+            opts.color_output = false
+        } else if a == "--tab" {
+            opts.tab_indent = true
+        } else if a == "--stream" {
+            opts.stream = true
+        } else if a == "--indent" {
+            if i + 1 >= args.len() {
+                fail err_syntax("--indent requires an integer argument", 0, 0)
+            }
+            i += 1
+            match parse_u64_strict(args[i]) {
+                .Some(n) => {
+                    if n > 7 {
+                        fail err_syntax("--indent takes a number between 0 and 7", 0, 0)
+                    }
+                    opts.indent = n
+                }
+                .None => fail err_syntax("--indent requires an integer argument", 0, 0),
+            }
+        } else if a == "--arg" {
+            if i + 2 >= args.len() {
+                fail err_syntax("--arg requires two arguments: name value", 0, 0)
+            }
+            let k = args[i + 1].clone()
+            let v = args[i + 2].clone()
+            opts.args.insert(k, v)
+            i += 2
+        } else if a == "--argjson" {
+            if i + 2 >= args.len() {
+                fail err_syntax("--argjson requires two arguments: name json", 0, 0)
+            }
+            let k = args[i + 1].clone()
+            let raw_v = args[i + 2]
+            let parsed = parse_json_stream(raw_v)?
+            if parsed.len() != 1 {
+                fail err_parse("invalid JSON text passed to --argjson")
+            }
+            opts.arg_json.insert(k, value_clone(parsed[0]))
+            i += 2
+        } else if a.len() >= 2 && a.byte(0) == 45 && a.byte(1) != 45 && !has_filter {
+            let ab = std.bytes.of_str(a)
+            for j in 1..ab.len() {
+                match ab[j] {
+                    110 => opts.null_input = true,
+                    82 => opts.raw_input = true,
+                    115 => opts.slurp = true,
+                    99 => opts.compact = true,
+                    114 => opts.raw_output = true,
+                    106 => opts.join_output = true,
+                    83 => opts.sort_keys = true,
+                    97 => opts.ascii_output = true,
+                    101 => opts.exit_status = true,
+                    67 => opts.color_output = true,
+                    77 => opts.color_output = false,
+                    _ => fail err_syntax("Unknown option: $a", 0, 0),
+                }
+            }
+        } else if a.len() >= 2 && a.byte(0) == 45 && a.byte(1) == 45 {
+            fail err_syntax("Unknown option: $a", 0, 0)
+        } else if !has_filter {
+            filter = a.clone()
+            has_filter = true
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+
+    if !has_filter {
+        filter = "."
+    }
+    ParsedCli { opts: opts, filter: filter, files: files, has_filter: has_filter }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cli = parse_cli(args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln(e.msg)
+                return e.exit_code
+            }
+        }
+
+        let raw_input: str = ""
+        if !cli.opts.null_input {
+            if cli.files.len() == 0 {
+                raw_input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+            } else {
+                for i in 0..cli.files.len() {
+                    let f = cli.files[i]
+                    if f == "-" {
+                        raw_input.push(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)
+                    } else {
+                        raw_input.push(std.sys.Fs.read_text(f)?)
+                    }
+                }
+            }
+        }
+
+        let res = run_jq(cli.filter, raw_input, cli.opts)
+        for i in 0..res.stderr.len() {
+            std.sys.Stdio.eprintln(res.stderr[i])
+        }
+        if res.formatted.len() > 0 || res.outputs.len() > 0 {
+            if cli.opts.join_output {
+                std.sys.Stdio.write_out(res.formatted)?
+            } else {
+                std.sys.Stdio.write_out("${res.formatted}\n")?
+            }
+        }
+        if res.error is .Some(err) {
+            std.sys.Stdio.eprintln(err)
+        }
+        res.exit_code
+    }
+}

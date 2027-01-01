@@ -1,0 +1,564 @@
+namespace jq_blood
+
+struct JsonReader {
+    src: str,
+    bytes: Vec<u8>,
+    pos: u64,
+}
+
+fn jr_new(src: str) -> JsonReader {
+    JsonReader { src: src.clone(), bytes: std.bytes.of_str(src), pos: 0 }
+}
+
+fn jr_skip_ws(mut r: JsonReader) {
+    while r.pos < r.bytes.len() {
+        let c = r.bytes[r.pos]
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn jr_hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else { -1 }
+}
+
+fn jr_read_hex4(mut r: JsonReader) -> u64 fails { JqErr } {
+    if r.pos + 4 > r.bytes.len() {
+        fail err_parse("Invalid unicode escape")
+    }
+    let acc: i64 = 0
+    for _ in 0..4 {
+        let d = jr_hex_val(r.bytes[r.pos])
+        if d < 0 {
+            fail err_parse("Invalid unicode escape")
+        }
+        acc = (acc << 4) | d
+        r.pos += 1
+    }
+    acc.to_u64()
+}
+
+fn push_utf8_cp(mut out: str, cp: u64) {
+    if cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
+        std.text.push_scalar(mut out, cp.to_u32())
+    } else {
+        out.push("\u{FFFD}")
+    }
+}
+
+fn jr_read_string(mut r: JsonReader) -> str fails { JqErr } {
+    if r.pos >= r.bytes.len() || r.bytes[r.pos] != 34 {
+        fail err_parse("Expected string")
+    }
+    r.pos += 1
+    let out: str = ""
+    while r.pos < r.bytes.len() {
+        let b = r.bytes[r.pos]
+        if b == 34 {
+            r.pos += 1
+            return out
+        }
+        if b < 32 {
+            fail err_parse("Unescaped control character in string")
+        }
+        if b == 92 {
+            r.pos += 1
+            if r.pos >= r.bytes.len() {
+                fail err_parse("Unfinished escape sequence")
+            }
+            let e = r.bytes[r.pos]
+            r.pos += 1
+            match e {
+                34 => out.push("\""),
+                92 => out.push("\\"),
+                47 => out.push("/"),
+                98 => out.push("\u{0008}"),
+                102 => out.push("\u{000C}"),
+                110 => out.push("\n"),
+                114 => out.push("\r"),
+                116 => out.push("\t"),
+                117 => {
+                    let u1 = jr_read_hex4(mut r)?
+                    if u1 >= 0xD800 && u1 <= 0xDBFF {
+                        if r.pos + 2 <= r.bytes.len() && r.bytes[r.pos] == 92 && r.bytes[r.pos + 1] == 117 {
+                            let saved = r.pos
+                            r.pos += 2
+                            let u2 = jr_read_hex4(mut r)?
+                            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                                let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                                push_utf8_cp(mut out, cp)
+                            } else {
+                                r.pos = saved
+                                push_utf8_cp(mut out, u1)
+                            }
+                        } else {
+                            push_utf8_cp(mut out, u1)
+                        }
+                    } else {
+                        push_utf8_cp(mut out, u1)
+                    }
+                }
+                _ => fail err_parse("Invalid escape sequence"),
+            }
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            r.pos += 1
+        } else {
+            let dec = std.text.decode_char_bounded(r.src, r.pos, r.src.len())
+            if dec.len == 0 {
+                fail err_parse("Invalid UTF-8 in JSON string")
+            }
+            std.text.push_scalar(mut out, dec.c)
+            r.pos += dec.len
+        }
+    }
+    fail err_parse("Unfinished string")
+}
+
+fn jr_match_lit(mut r: JsonReader, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if r.pos + lb.len() > r.bytes.len() {
+        return false
+    }
+    for i in 0..lb.len() {
+        if r.bytes[r.pos + i] != lb[i] {
+            return false
+        }
+    }
+    r.pos += lb.len()
+    true
+}
+
+fn jr_read_number(mut r: JsonReader) -> f64 fails { JqErr } {
+    let start = r.pos
+    if r.pos < r.bytes.len() && r.bytes[r.pos] == 45 {
+        r.pos += 1
+    }
+    if r.pos >= r.bytes.len() {
+        fail err_parse("Invalid number")
+    }
+    if r.bytes[r.pos] == 48 {
+        r.pos += 1
+        if r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
+            fail err_parse("Leading zero in number")
+        }
+    } else if r.bytes[r.pos] >= 49 && r.bytes[r.pos] <= 57 {
+        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
+            r.pos += 1
+        }
+    } else {
+        fail err_parse("Invalid number")
+    }
+    if r.pos < r.bytes.len() && r.bytes[r.pos] == 46 {
+        r.pos += 1
+        let frac_start = r.pos
+        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
+            r.pos += 1
+        }
+        if r.pos == frac_start {
+            fail err_parse("Invalid fractional number")
+        }
+    }
+    if r.pos < r.bytes.len() && (r.bytes[r.pos] == 101 || r.bytes[r.pos] == 69) {
+        r.pos += 1
+        if r.pos < r.bytes.len() && (r.bytes[r.pos] == 43 || r.bytes[r.pos] == 45) {
+            r.pos += 1
+        }
+        let exp_start = r.pos
+        while r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {
+            r.pos += 1
+        }
+        if r.pos == exp_start {
+            fail err_parse("Invalid exponent in number")
+        }
+    }
+    let slice = r.src[start..r.pos]
+    std.num.parse_f64(slice) catch {
+        _ => fail err_parse("Invalid number near '$slice'"),
+    }
+}
+
+fn jr_read_value(mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
+    if depth > 512 {
+        fail err_parse("JSON nesting depth exceeded")
+    }
+    jr_skip_ws(mut r)
+    if r.pos >= r.bytes.len() {
+        fail err_parse("Unexpected end of JSON input")
+    }
+    let c = r.bytes[r.pos]
+    if c == 123 {
+        r.pos += 1
+        let out: Map<str, Value> = Map.new()
+        jr_skip_ws(mut r)
+        if r.pos < r.bytes.len() && r.bytes[r.pos] == 125 {
+            r.pos += 1
+            return .Obj(out)
+        }
+        loop {
+            jr_skip_ws(mut r)
+            if r.pos >= r.bytes.len() || r.bytes[r.pos] != 34 {
+                fail err_parse("Expected string key in object")
+            }
+            let k = jr_read_string(mut r)?
+            jr_skip_ws(mut r)
+            if r.pos >= r.bytes.len() || r.bytes[r.pos] != 58 {
+                fail err_parse("Expected ':' after object key")
+            }
+            r.pos += 1
+            let v = jr_read_value(mut r, depth + 1)?
+            out.insert(k, v)
+            jr_skip_ws(mut r)
+            if r.pos >= r.bytes.len() {
+                fail err_parse("Unfinished object")
+            }
+            if r.bytes[r.pos] == 44 {
+                r.pos += 1
+            } else if r.bytes[r.pos] == 125 {
+                r.pos += 1
+                return .Obj(out)
+            } else {
+                fail err_parse("Expected ',' or '}' in object")
+            }
+        }
+    } else if c == 91 {
+        r.pos += 1
+        let out: Vec<Value> = Vec.new()
+        jr_skip_ws(mut r)
+        if r.pos < r.bytes.len() && r.bytes[r.pos] == 93 {
+            r.pos += 1
+            return .Arr(out)
+        }
+        loop {
+            let v = jr_read_value(mut r, depth + 1)?
+            out.push(v)
+            jr_skip_ws(mut r)
+            if r.pos >= r.bytes.len() {
+                fail err_parse("Unfinished array")
+            }
+            if r.bytes[r.pos] == 44 {
+                r.pos += 1
+            } else if r.bytes[r.pos] == 93 {
+                r.pos += 1
+                return .Arr(out)
+            } else {
+                fail err_parse("Expected ',' or ']' in array")
+            }
+        }
+    } else if c == 34 {
+        .Str(jr_read_string(mut r)?)
+    } else if c == 116 {
+        if jr_match_lit(mut r, "true") {
+            .Bool(true)
+        } else {
+            fail err_parse("Invalid literal")
+        }
+    } else if c == 102 {
+        if jr_match_lit(mut r, "false") {
+            .Bool(false)
+        } else {
+            fail err_parse("Invalid literal")
+        }
+    } else if c == 110 {
+        if jr_match_lit(mut r, "null") {
+            .Null
+        } else {
+            fail err_parse("Invalid literal")
+        }
+    } else if c == 45 || (c >= 48 && c <= 57) {
+        .Num(jr_read_number(mut r)?)
+    } else {
+        fail err_parse("Unexpected character at position ${r.pos}")
+    }
+}
+
+pub fn parse_json_stream(input: str) -> Vec<Value> fails { JqErr } {
+    let r = jr_new(input)
+    let values: Vec<Value> = Vec.new()
+    loop {
+        jr_skip_ws(mut r)
+        if r.pos >= r.bytes.len() {
+            break
+        }
+        let v = jr_read_value(mut r, 0)?
+        values.push(v)
+    }
+    values
+}
+
+pub fn escape_ascii(s: str) -> str {
+    let out: str = ""
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let byte = b[i]
+        if byte < 128 {
+            std.text.push_byte(mut out, byte)
+            i += 1
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, s.len())
+            let cp = dec.c
+            if cp <= 65535 {
+                push_hex4_escape(mut out, cp)
+            } else {
+                let adj = cp - 65536
+                let hi = 55296 + (adj / 1024)
+                let lo = 56320 + (adj % 1024)
+                push_hex4_escape(mut out, hi)
+                push_hex4_escape(mut out, lo)
+            }
+            i += if dec.len > 0 { dec.len } else { 1 }
+        }
+    }
+    out
+}
+
+fn push_hex4_escape(mut out: str, code: u32) {
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    out.push("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        let nib = ((code >> shift) & 0xF).to_u64()
+        let hb = db[nib]
+        if hb < 128 {
+            std.text.push_byte(mut out, hb)
+        }
+    }
+}
+
+pub fn format_jq_value(v: Value, opts: Options) -> str {
+    if (opts.raw_output || opts.join_output) {
+        if v is .Str(s) {
+            return if opts.ascii_output { escape_ascii(s) } else { s.clone() }
+        }
+    }
+    let indent_str: str = ""
+    if !opts.compact {
+        if opts.tab_indent {
+            indent_str = "\t"
+        } else {
+            for _ in 0..opts.indent {
+                indent_str.push(" ")
+            }
+        }
+    }
+    let out: str = ""
+    push_json_value(mut out, v, indent_str, 0, opts.sort_keys, opts.ascii_output)
+    out
+}
+
+fn split_raw_lines(raw: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    if raw.len() == 0 {
+        return lines
+    }
+    let b = std.bytes.of_str(raw)
+    let end = b.len()
+    if end > 0 && b[end - 1] == 10 {
+        end -= 1
+        if end > 0 && b[end - 1] == 13 {
+            end -= 1
+        }
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        if b[i] == 10 {
+            let line_end = if i > start && b[i - 1] == 13 { i - 1 } else { i }
+            lines.push(raw[start..line_end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    lines.push(raw[start..end].clone())
+    lines
+}
+
+fn is_blank(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c != 32 && c != 9 && c != 13 && c != 10 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
+    if is_blank(filter) {
+        return RunResult {
+            outputs: Vec.new(),
+            formatted: "",
+            stderr: Vec.new(),
+            error: .None,
+            exit_code: 0,
+            truncated: false,
+        }
+    }
+
+    let prog = parse_filter(filter) catch {
+        e => {
+            return RunResult {
+                outputs: Vec.new(),
+                formatted: "",
+                stderr: Vec.new(),
+                error: .Some(e.msg),
+                exit_code: 3,
+                truncated: false,
+            }
+        }
+    }
+
+    let inputs: Vec<Value> = Vec.new()
+    let parse_err: Option<str> = .None
+    if opts.null_input {
+        inputs.push(.Null)
+    } else if opts.raw_input {
+        if opts.slurp {
+            inputs.push(.Str(raw_input.clone()))
+        } else {
+            let lines = split_raw_lines(raw_input)
+            for i in 0..lines.len() {
+                inputs.push(.Str(lines[i].clone()))
+            }
+        }
+    } else {
+        let parsed_ok = true
+        let parsed: Vec<Value> = parse_json_stream(raw_input) catch {
+            e => {
+                parse_err = .Some(e.msg)
+                parsed_ok = false
+                Vec.new()
+            }
+        }
+        if parsed_ok {
+            if opts.stream {
+                let ctx = make_eval_ctx()
+                let events: Vec<Value> = Vec.new()
+                let empty_prefix: Vec<PathSeg> = Vec.new()
+                for i in 0..parsed.len() {
+                    let ev = to_stream_events(parsed[i], empty_prefix.view_of(), mut ctx) catch {
+                        e => {
+                            parse_err = .Some(e.msg)
+                            break
+                        }
+                    }
+                    for j in 0..ev.len() {
+                        events.push(value_clone(ev[j]))
+                    }
+                }
+                if opts.slurp {
+                    inputs.push(.Arr(events))
+                } else {
+                    for i in 0..events.len() {
+                        inputs.push(value_clone(events[i]))
+                    }
+                }
+            } else if opts.slurp {
+                inputs.push(.Arr(parsed))
+            } else {
+                for i in 0..parsed.len() {
+                    inputs.push(value_clone(parsed[i]))
+                }
+            }
+        }
+    }
+
+    if parse_err is .Some(msg) {
+        return RunResult {
+            outputs: Vec.new(),
+            formatted: "",
+            stderr: Vec.new(),
+            error: .Some(msg),
+            exit_code: 4,
+            truncated: false,
+        }
+    }
+
+    let vars: Map<str, Value> = Map.new()
+    let ak = opts.args.keys_view()
+    for i in 0..ak.len() {
+        let k = ak[i]
+        let v = opts.args.get(k) catch { NotFound {} => "" }
+        vars.insert(k.clone(), .Str(v.clone()))
+    }
+    let ajk = opts.arg_json.keys_view()
+    for i in 0..ajk.len() {
+        let k = ajk[i]
+        let v = opts.arg_json.get(k) catch { NotFound {} => .Null }
+        vars.insert(k.clone(), value_clone(v))
+    }
+
+    let all_outputs: Vec<Value> = Vec.new()
+    let all_stderr: Vec<str> = Vec.new()
+    let truncated = false
+    let error_msg: Option<str> = .None
+    let exit_code: u8 = 0
+
+    for i in 0..inputs.len() {
+        let ok = true
+        let (res, errs, trunc) = eval_filter(prog, inputs[i], vars) catch {
+            e => {
+                if e.kind is .Halt {
+                    if e.msg.len() > 0 {
+                        error_msg = .Some(e.msg.clone())
+                    }
+                } else {
+                    error_msg = .Some("jq: error: ${e.msg}")
+                }
+                exit_code = e.exit_code
+                ok = false
+                let ev_r: Vec<Value> = Vec.new()
+                let ev_e: Vec<str> = Vec.new()
+                (ev_r, ev_e, false)
+            }
+        }
+        if !ok {
+            break
+        }
+        for j in 0..res.len() {
+            all_outputs.push(value_clone(res[j]))
+        }
+        for j in 0..errs.len() {
+            all_stderr.push(errs[j].clone())
+        }
+        if trunc {
+            truncated = true
+            break
+        }
+    }
+
+    let sep = if opts.join_output { "" } else { "\n" }
+    let formatted: str = ""
+    for i in 0..all_outputs.len() {
+        if i > 0 {
+            formatted.push(sep)
+        }
+        formatted.push(format_jq_value(all_outputs[i], opts))
+    }
+
+    if opts.exit_status && error_msg is .None {
+        if all_outputs.len() == 0 {
+            exit_code = 4
+        } else {
+            let last = all_outputs[all_outputs.len() - 1]
+            exit_code = if jq_truthy(last) { 0 } else { 1 }
+        }
+    }
+
+    RunResult {
+        outputs: all_outputs,
+        formatted: formatted,
+        stderr: all_stderr,
+        error: error_msg,
+        exit_code: exit_code,
+        truncated: truncated,
+    }
+}

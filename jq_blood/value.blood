@@ -1,0 +1,1118 @@
+namespace jq_blood
+
+pub fn jq_type(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+    }
+}
+
+pub fn jq_truthy(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub fn value_clone(v: Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n),
+        .Str(s) => .Str(s.clone()),
+        .Arr(xs) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(value_clone(xs[i]))
+            }
+            .Arr(out)
+        },
+        .Obj(m) => {
+            let out: Map<str, Value> = Map.new()
+            let ks = m.keys_view()
+            for i in 0..ks.len() {
+                let k = ks[i]
+                if m.get_view(k) is .Some(vv) {
+                    out.insert(k.clone(), value_clone(vv.to_owned()))
+                }
+            }
+            .Obj(out)
+        },
+    }
+}
+
+fn type_rank(v: Value) -> u8 {
+    match v {
+        .Null => 0,
+        .Bool(b) => if b { 2 } else { 1 },
+        .Num(_) => 3,
+        .Str(_) => 4,
+        .Arr(_) => 5,
+        .Obj(_) => 6,
+    }
+}
+
+pub fn obj_keys_sorted(m: Map<str, Value>) -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    keys
+}
+
+pub fn jq_compare_depth(a: Value, b: Value, depth: u64) -> i64 fails { JqErr } {
+    if depth > 256 {
+        fail err_runtime("Comparison too deep")
+    }
+    let ra = type_rank(a)
+    let rb = type_rank(b)
+    if ra != rb {
+        return ra.to_i64() - rb.to_i64()
+    }
+    match a {
+        .Null => 0,
+        .Bool(_) => 0,
+        .Num(na) => {
+            let .Num(nb) = b else { return 0 }
+            let an = std.f64.is_nan(na)
+            let bn = std.f64.is_nan(nb)
+            if an && bn { return 0 }
+            if an { return -1 }
+            if bn { return 1 }
+            if na < nb { -1 } else if na > nb { 1 } else { 0 }
+        },
+        .Str(sa) => {
+            let .Str(sb) = b else { return 0 }
+            match std.text.cmp(sa, sb) {
+                .Less => -1,
+                .Equal => 0,
+                .Greater => 1,
+            }
+        },
+        .Arr(aa) => {
+            let .Arr(ab) = b else { return 0 }
+            let min_len = if aa.len() < ab.len() { aa.len() } else { ab.len() }
+            for i in 0..min_len {
+                let c = jq_compare_depth(aa[i], ab[i], depth + 1)?
+                if c != 0 {
+                    return c
+                }
+            }
+            aa.len().to_i64() - ab.len().to_i64()
+        },
+        .Obj(ma) => {
+            let .Obj(mb) = b else { return 0 }
+            let ka = obj_keys_sorted(ma)
+            let kb = obj_keys_sorted(mb)
+            let min_len = if ka.len() < kb.len() { ka.len() } else { kb.len() }
+            for i in 0..min_len {
+                match std.text.cmp(ka[i], kb[i]) {
+                    .Less => return -1,
+                    .Greater => return 1,
+                    .Equal => (),
+                }
+            }
+            if ka.len() != kb.len() {
+                return ka.len().to_i64() - kb.len().to_i64()
+            }
+            for i in 0..ka.len() {
+                let k = ka[i]
+                let va = ma.get(k) catch { NotFound {} => .Null }
+                let vb = mb.get(k) catch { NotFound {} => .Null }
+                let c = jq_compare_depth(va, vb, depth + 1)?
+                if c != 0 {
+                    return c
+                }
+            }
+            0
+        },
+    }
+}
+
+pub fn jq_compare(a: Value, b: Value) -> i64 fails { JqErr } {
+    jq_compare_depth(a, b, 0)?
+}
+
+pub fn jq_equal_depth(a: Value, b: Value, depth: u64) -> bool fails { JqErr } {
+    if depth > 256 {
+        fail err_runtime("Equality check too deep")
+    }
+    if type_rank(a) != type_rank(b) {
+        return false
+    }
+    match a {
+        .Null => true,
+        .Bool(ba) => {
+            let .Bool(bb) = b else { return false }
+            ba == bb
+        },
+        .Num(na) => {
+            let .Num(nb) = b else { return false }
+            na == nb
+        },
+        .Str(sa) => {
+            let .Str(sb) = b else { return false }
+            sa == sb
+        },
+        .Arr(aa) => {
+            let .Arr(ab) = b else { return false }
+            if aa.len() != ab.len() {
+                return false
+            }
+            for i in 0..aa.len() {
+                if !jq_equal_depth(aa[i], ab[i], depth + 1)? {
+                    return false
+                }
+            }
+            true
+        },
+        .Obj(ma) => {
+            let .Obj(mb) = b else { return false }
+            if ma.len() != mb.len() {
+                return false
+            }
+            let kv = ma.keys_view()
+            for i in 0..kv.len() {
+                let k = kv[i]
+                if !mb.contains(k) {
+                    return false
+                }
+                let va = ma.get(k) catch { NotFound {} => .Null }
+                let vb = mb.get(k) catch { NotFound {} => .Null }
+                if !jq_equal_depth(va, vb, depth + 1)? {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+pub fn jq_equal(a: Value, b: Value) -> bool fails { JqErr } {
+    jq_equal_depth(a, b, 0)?
+}
+
+pub fn push_json_str(mut out: str, s: str, ascii_only: bool) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char_bounded(s, i, s.len())
+        let cp = dec.c
+        if cp == 34 {
+            out.push("\\\"")
+        } else if cp == 92 {
+            out.push("\\\\")
+        } else if cp == 8 {
+            out.push("\\b")
+        } else if cp == 12 {
+            out.push("\\f")
+        } else if cp == 10 {
+            out.push("\\n")
+        } else if cp == 13 {
+            out.push("\\r")
+        } else if cp == 9 {
+            out.push("\\t")
+        } else if cp < 32 {
+            out.push("\\u00")
+            push_hex_byte(mut out, cp.to_u8())
+        } else if ascii_only && cp > 127 {
+            if cp <= 65535 {
+                out.push("\\u")
+                push_hex_u16(mut out, cp.to_u16())
+            } else {
+                let adj = cp - 65536
+                let hi = (55296 + (adj / 1024)).to_u16()
+                let lo = (56320 + (adj % 1024)).to_u16()
+                out.push("\\u")
+                push_hex_u16(mut out, hi)
+                out.push("\\u")
+                push_hex_u16(mut out, lo)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+        i += if dec.len > 0 { dec.len } else { 1 }
+    }
+    out.push("\"")
+}
+
+fn hex_digit_char(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+fn push_hex_byte(mut out: str, b: u8) {
+    std.text.push_byte(mut out, hex_digit_char(b / 16))
+    std.text.push_byte(mut out, hex_digit_char(b % 16))
+}
+
+fn push_hex_u16(mut out: str, v: u16) {
+    push_hex_byte(mut out, (v / 256).to_u8())
+    push_hex_byte(mut out, (v % 256).to_u8())
+}
+
+pub fn format_number(n: f64) -> str {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+        return "null"
+    }
+    if n == 0.0 {
+        return "0"
+    }
+    let abs_n = std.f64.abs(n)
+    if std.f64.floor(n) == n && abs_n < 9007199254740992.0 {
+        let s = ""
+        std.text.push_i64(mut s, n.to_i64())
+        return s
+    }
+    let s = ""
+    std.text.push_f64(mut s, n, 12)
+    // Trim trailing zeros after decimal point
+    if s.contains(".") {
+        while s.len() > 0 && s.byte(s.len() - 1) == '0' {
+            s = s[0..s.len() - 1].clone()
+        }
+        if s.len() > 0 && s.byte(s.len() - 1) == '.' {
+            s = s[0..s.len() - 1].clone()
+        }
+    }
+    s
+}
+
+pub fn push_json_value(mut out: str, v: Value, indent_str: str, depth: u64, sort_keys: bool, ascii_only: bool) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => out.push(format_number(n)),
+        .Str(s) => push_json_str(mut out, s, ascii_only),
+        .Arr(xs) => {
+            if xs.is_empty() {
+                out.push("[]")
+                return
+            }
+            if indent_str.is_empty() {
+                out.push("[")
+                for i in 0..xs.len() {
+                    if i > 0 { out.push(",") }
+                    push_json_value(mut out, xs[i], indent_str, depth + 1, sort_keys, ascii_only)
+                }
+                out.push("]")
+            } else {
+                out.push("[\n")
+                for i in 0..xs.len() {
+                    if i > 0 { out.push(",\n") }
+                    for _ in 0..(depth + 1) { out.push(indent_str) }
+                    push_json_value(mut out, xs[i], indent_str, depth + 1, sort_keys, ascii_only)
+                }
+                out.push("\n")
+                for _ in 0..depth { out.push(indent_str) }
+                out.push("]")
+            }
+        },
+        .Obj(m) => {
+            if m.len() == 0 {
+                out.push("{}")
+                return
+            }
+            let keys: Vec<str> = if sort_keys {
+                obj_keys_sorted(m)
+            } else {
+                let ks: Vec<str> = Vec.new()
+                let kv = m.keys_view()
+                for i in 0..kv.len() {
+                    ks.push(kv[i].clone())
+                }
+                ks
+            }
+            if indent_str.is_empty() {
+                out.push("{")
+                for i in 0..keys.len() {
+                    if i > 0 { out.push(",") }
+                    let k = keys[i]
+                    push_json_str(mut out, k, ascii_only)
+                    out.push(":")
+                    let vv = m.get(k) catch { NotFound {} => .Null }
+                    push_json_value(mut out, vv, indent_str, depth + 1, sort_keys, ascii_only)
+                }
+                out.push("}")
+            } else {
+                out.push("{\n")
+                for i in 0..keys.len() {
+                    if i > 0 { out.push(",\n") }
+                    for _ in 0..(depth + 1) { out.push(indent_str) }
+                    let k = keys[i]
+                    push_json_str(mut out, k, ascii_only)
+                    out.push(": ")
+                    let vv = m.get(k) catch { NotFound {} => .Null }
+                    push_json_value(mut out, vv, indent_str, depth + 1, sort_keys, ascii_only)
+                }
+                out.push("\n")
+                for _ in 0..depth { out.push(indent_str) }
+                out.push("}")
+            }
+        },
+    }
+}
+
+pub fn json_dump_compact(v: Value, ascii_only: bool) -> str {
+    let out = ""
+    push_json_value(mut out, v, "", 0, false, ascii_only)
+    out
+}
+
+pub fn jq_to_string(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        other => json_dump_compact(other, false),
+    }
+}
+
+pub fn jq_short_dump(v: Value) -> str {
+    let s = json_dump_compact(v, false)
+    if s.len() > 40 {
+        let cut = s.floor_char_boundary(37)
+        "${s[0..cut]}..."
+    } else {
+        s
+    }
+}
+
+pub fn jq_add(a: Value, b: Value) -> Value fails { JqErr } {
+    if a is .Null { return value_clone(b) }
+    if b is .Null { return value_clone(a) }
+    match a {
+        .Num(na) => if b is .Num(nb) { return .Num(na + nb) },
+        .Str(sa) => if b is .Str(sb) { return .Str(std.text.concat(sa, sb)) },
+        .Arr(aa) => if b is .Arr(ab) {
+            let out: Vec<Value> = Vec.with_capacity(aa.len() + ab.len())
+            for i in 0..aa.len() { out.push(value_clone(aa[i])) }
+            for i in 0..ab.len() { out.push(value_clone(ab[i])) }
+            return .Arr(out)
+        },
+        .Obj(ma) => if b is .Obj(mb) {
+            let .Obj(out) = value_clone(a) else { return .Null }
+            let kb = mb.keys_view()
+            for i in 0..kb.len() {
+                let k = kb[i]
+                let vv = mb.get(k) catch { NotFound {} => .Null }
+                out.insert(k.clone(), vv)
+            }
+            return .Obj(out)
+        },
+        _ => (),
+    }
+    fail err_runtime("${jq_type(a)} (${jq_short_dump(a)}) and ${jq_type(b)} (${jq_short_dump(b)}) cannot be added")
+}
+
+pub fn jq_sub(a: Value, b: Value) -> Value fails { JqErr } {
+    match a {
+        .Num(na) => if b is .Num(nb) { return .Num(na - nb) },
+        .Arr(aa) => if b is .Arr(ab) {
+            let out: Vec<Value> = Vec.new()
+            for i in 0..aa.len() {
+                let found = false
+                for j in 0..ab.len() {
+                    if jq_equal(aa[i], ab[j])? {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    out.push(value_clone(aa[i]))
+                }
+            }
+            return .Arr(out)
+        },
+        _ => (),
+    }
+    fail err_runtime("${jq_type(a)} (${jq_short_dump(a)}) and ${jq_type(b)} (${jq_short_dump(b)}) cannot be subtracted")
+}
+
+fn deep_merge(a: Map<str, Value>, b: Map<str, Value>, depth: u64) -> Map<str, Value> fails { JqErr } {
+    if depth > 256 {
+        fail err_runtime("Object merge depth exceeded")
+    }
+    let out: Map<str, Value> = Map.new()
+    let ka = a.keys_view()
+    for i in 0..ka.len() {
+        let k = ka[i]
+        let va = a.get(k) catch { NotFound {} => .Null }
+        out.insert(k.clone(), value_clone(va))
+    }
+    let kb = b.keys_view()
+    for i in 0..kb.len() {
+        let k = kb[i]
+        let vb = b.get(k) catch { NotFound {} => .Null }
+        let va_opt = out.lookup(k)
+        if va_opt is .Some(va) {
+            match va {
+                .Obj(oa) => match vb {
+                    .Obj(ob) => out.insert(k.clone(), .Obj(deep_merge(oa, ob, depth + 1)?)),
+                    _ => out.insert(k.clone(), vb),
+                },
+                _ => out.insert(k.clone(), vb),
+            }
+        } else {
+            out.insert(k.clone(), vb)
+        }
+    }
+    out
+}
+
+pub fn jq_mul(a: Value, b: Value) -> Value fails { JqErr } {
+    match a {
+        .Num(na) => match b {
+            .Num(nb) => return .Num(na * nb),
+            .Str(sb) => return jq_mul(.Str(sb.clone()), .Num(na))?,
+            _ => (),
+        },
+        .Str(sa) => if b is .Num(nb) {
+            if nb <= 0.0 || std.f64.is_nan(nb) {
+                return .Null
+            }
+            let count = std.f64.floor(nb).to_u64()
+            if sa.len() * count > 5000000 {
+                fail err_runtime("String repetition result too large")
+            }
+            return .Str(std.text.repeat(sa, count))
+        },
+        .Obj(ma) => if b is .Obj(mb) {
+            return .Obj(deep_merge(ma, mb, 0)?)
+        },
+        _ => (),
+    }
+    fail err_runtime("${jq_type(a)} (${jq_short_dump(a)}) and ${jq_type(b)} (${jq_short_dump(b)}) cannot be multiplied")
+}
+
+pub fn jq_div(a: Value, b: Value) -> Value fails { JqErr } {
+    match a {
+        .Num(na) => if b is .Num(nb) {
+            if nb == 0.0 {
+                fail err_runtime("number (${format_number(na)}) and number (0) cannot be divided because the divisor is zero")
+            }
+            return .Num(na / nb)
+        },
+        .Str(sa) => if b is .Str(sb) {
+            let parts = sa.split(sb)
+            let out: Vec<Value> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() {
+                out.push(.Str(parts[i].clone()))
+            }
+            return .Arr(out)
+        },
+        _ => (),
+    }
+    fail err_runtime("${jq_type(a)} (${jq_short_dump(a)}) and ${jq_type(b)} (${jq_short_dump(b)}) cannot be divided")
+}
+
+pub fn jq_mod(a: Value, b: Value) -> Value fails { JqErr } {
+    if a is .Num(na) && b is .Num(nb) {
+        if nb == 0.0 {
+            fail err_runtime("number (${format_number(na)}) and number (0) cannot be divided (remainder) because the divisor is zero")
+        }
+        return .Num((na.to_i64() % nb.to_i64()).to_f64())
+    }
+    fail err_runtime("${jq_type(a)} (${jq_short_dump(a)}) and ${jq_type(b)} (${jq_short_dump(b)}) cannot be divided (remainder)")
+}
+
+pub fn jq_contains_depth(a: Value, b: Value, depth: u64) -> bool fails { JqErr } {
+    if depth > 256 {
+        fail err_runtime("Containment check too deep")
+    }
+    if type_rank(a) != type_rank(b) {
+        return false
+    }
+    match a {
+        .Str(sa) => {
+            let .Str(sb) = b else { return false }
+            sa.contains(sb)
+        },
+        .Arr(aa) => {
+            let .Arr(ab) = b else { return false }
+            for i in 0..ab.len() {
+                let found = false
+                for j in 0..aa.len() {
+                    if jq_contains_depth(aa[j], ab[i], depth + 1)? {
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        .Obj(ma) => {
+            let .Obj(mb) = b else { return false }
+            let kb = mb.keys_view()
+            for i in 0..kb.len() {
+                let k = kb[i]
+                if !ma.contains(k) { return false }
+                let va = ma.get(k) catch { NotFound {} => .Null }
+                let vb = mb.get(k) catch { NotFound {} => .Null }
+                if !jq_contains_depth(va, vb, depth + 1)? { return false }
+            }
+            true
+        },
+        _ => jq_equal(a, b)?,
+    }
+}
+
+pub fn jq_contains(a: Value, b: Value) -> bool fails { JqErr } {
+    jq_contains_depth(a, b, 0)?
+}
+
+pub fn str_codepoint_offsets(s: str) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < s.len() {
+        offs.push(i)
+        let dec = std.text.decode_char_bounded(s, i, s.len())
+        i += if dec.len > 0 { dec.len } else { 1 }
+    }
+    offs
+}
+
+pub fn str_char_len(s: str) -> u64 {
+    str_codepoint_offsets(s).len()
+}
+
+pub fn jq_length(v: Value) -> f64 fails { JqErr } {
+    match v {
+        .Null => 0.0,
+        .Str(s) => str_char_len(s).to_f64(),
+        .Arr(xs) => xs.len().to_f64(),
+        .Obj(m) => m.len().to_f64(),
+        .Num(n) => std.f64.abs(n),
+        .Bool(_) => fail err_runtime("boolean (${jq_short_dump(v)}) has no length"),
+    }
+}
+
+pub fn jq_get_path(root: Value, path: [PathSeg]) -> Value fails { JqErr } {
+    let curr = value_clone(root)
+    for i in 0..path.len() {
+        if curr is .Null { return .Null }
+        match path[i] {
+            .Key(k) => {
+                let .Obj(m) = curr else {
+                    fail err_runtime("Cannot index ${jq_type(curr)} with string \"$k\"")
+                }
+                curr = m.get(k) catch { NotFound {} => .Null }
+            },
+            .Idx(raw_i) => {
+                let .Arr(xs) = curr else {
+                    fail err_runtime("Cannot index ${jq_type(curr)} with number")
+                }
+                let actual = if raw_i < 0 { xs.len().to_i64() + raw_i } else { raw_i }
+                if actual >= 0 && actual.to_u64() < xs.len() {
+                    curr = value_clone(xs[actual.to_u64()])
+                } else {
+                    curr = .Null
+                }
+            },
+        }
+    }
+    curr
+}
+
+pub fn jq_set_path(root: Value, path: [PathSeg], at: u64, val: Value) -> Value fails { JqErr } {
+    if at >= path.len() {
+        return value_clone(val)
+    }
+    if path.len() > 256 {
+        fail err_runtime("Path depth exceeded")
+    }
+    match path[at] {
+        .Key(k) => {
+            let m: Map<str, Value> = match root {
+                .Null => Map.new(),
+                .Obj(existing) => {
+                    let c: Map<str, Value> = Map.new()
+                    let ek = existing.keys_view()
+                    for i in 0..ek.len() {
+                        let key = ek[i]
+                        let v = existing.get(key) catch { NotFound {} => .Null }
+                        c.insert(key.clone(), value_clone(v))
+                    }
+                    c
+                },
+                _ => fail err_runtime("Cannot index ${jq_type(root)} with string \"$k\""),
+            }
+            let prev = m.get(k) catch { NotFound {} => .Null }
+            let updated = jq_set_path(prev, path, at + 1, val)?
+            m.insert(k.clone(), updated)
+            .Obj(m)
+        },
+        .Idx(raw_i) => {
+            let xs: Vec<Value> = match root {
+                .Null => Vec.new(),
+                .Arr(existing) => {
+                    let c: Vec<Value> = Vec.new()
+                    for i in 0..existing.len() {
+                        c.push(value_clone(existing[i]))
+                    }
+                    c
+                },
+                _ => fail err_runtime("Cannot index ${jq_type(root)} with number"),
+            }
+            let idx = raw_i
+            if idx < 0 { idx = xs.len().to_i64() + idx }
+            if idx < 0 { fail err_runtime("Out of bounds negative array index") }
+            let uidx = idx.to_u64()
+            while xs.len() <= uidx {
+                xs.push(.Null)
+            }
+            let updated = jq_set_path(xs[uidx], path, at + 1, val)?
+            xs[uidx] = updated
+            .Arr(xs)
+        },
+    }
+}
+
+pub fn jq_del_one_path(root: Value, path: [PathSeg], at: u64) -> Value {
+    if at >= path.len() || root is .Null {
+        return value_clone(root)
+    }
+    let is_last = at + 1 == path.len()
+    match path[at] {
+        .Key(k) => {
+            let .Obj(existing) = root else { return value_clone(root) }
+            if is_last {
+                let m: Map<str, Value> = Map.new()
+                let kv = existing.keys_view()
+                for i in 0..kv.len() {
+                    let ek = kv[i]
+                    if ek != k {
+                        let ev = existing.get(ek) catch { NotFound {} => .Null }
+                        m.insert(ek.clone(), ev)
+                    }
+                }
+                .Obj(m)
+            } else {
+                let .Obj(m) = value_clone(root) else { return value_clone(root) }
+                if m.lookup(k) is .Some(child) {
+                    m.insert(k.clone(), jq_del_one_path(child, path, at + 1))
+                }
+                .Obj(m)
+            }
+        },
+        .Idx(raw_i) => {
+            let .Arr(existing) = root else { return value_clone(root) }
+            let actual = if raw_i < 0 { existing.len().to_i64() + raw_i } else { raw_i }
+            if actual < 0 || actual.to_u64() >= existing.len() {
+                return value_clone(root)
+            }
+            let uidx = actual.to_u64()
+            if is_last {
+                let xs: Vec<Value> = Vec.new()
+                for i in 0..existing.len() {
+                    if i != uidx {
+                        xs.push(value_clone(existing[i]))
+                    }
+                }
+                .Arr(xs)
+            } else {
+                let .Arr(xs) = value_clone(root) else { return value_clone(root) }
+                xs[uidx] = jq_del_one_path(xs[uidx], path, at + 1)
+                .Arr(xs)
+            }
+        },
+    }
+}
+
+pub fn jq_del_paths(root: Value, paths: Vec<Vec<PathSeg>>) -> Value {
+    if root is .Null { return .Null }
+    // Sort deeper paths first and higher array indices first
+    let order: Vec<u64> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        if !paths[i].is_empty() { order.push(i) }
+    }
+    // Simple insertion sort matching TS comparator
+    for i in 1..order.len() {
+        let key_idx = order[i]
+        let j = i
+        while j > 0 {
+            let pa = paths[order[j - 1]]
+            let pb = paths[key_idx]
+            let swap = if pa.len() != pb.len() {
+                pa.len() < pb.len()
+            } else {
+                let la = pa[pa.len() - 1]
+                let lb = pb[pb.len() - 1]
+                match la {
+                    .Idx(ia) => match lb {
+                        .Idx(ib) => ia < ib,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            if swap {
+                order[j] = order[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key_idx
+    }
+    let curr = value_clone(root)
+    for i in 0..order.len() {
+        curr = jq_del_one_path(curr, paths[order[i]], 0)
+    }
+    curr
+}
+
+pub fn jq_slice(target: Value, start: Option<i64>, end: Option<i64>) -> Value fails { JqErr } {
+    if target is .Null { return .Null }
+    match target {
+        .Arr(xs) => {
+            let len = xs.len().to_i64()
+            let s = start ?? 0
+            let e = end ?? len
+            if s < 0 { s += len }
+            if e < 0 { e += len }
+            if s < 0 { s = 0 }
+            if e < 0 { e = 0 }
+            if s > len { s = len }
+            if e > len { e = len }
+            if e <= s { return .Arr(Vec.new()) }
+            let out: Vec<Value> = Vec.new()
+            for i in s.to_u64()..e.to_u64() {
+                out.push(value_clone(xs[i]))
+            }
+            .Arr(out)
+        },
+        .Str(text) => {
+            let offs = str_codepoint_offsets(text)
+            let len = offs.len().to_i64()
+            let s = start ?? 0
+            let e = end ?? len
+            if s < 0 { s += len }
+            if e < 0 { e += len }
+            if s < 0 { s = 0 }
+            if e < 0 { e = 0 }
+            if s > len { s = len }
+            if e > len { e = len }
+            if e <= s { return .Str("") }
+            let b_start = offs[s.to_u64()]
+            let b_end = if e.to_u64() < offs.len() { offs[e.to_u64()] } else { text.len() }
+            .Str(text[b_start..b_end].clone())
+        },
+        _ => fail err_runtime("Cannot slice ${jq_type(target)}"),
+    }
+}
+
+pub fn jq_index_value(target: Value, index: Value) -> Value fails { JqErr } {
+    if target is .Null { return .Null }
+    match index {
+        .Str(k) => {
+            let .Obj(m) = target else {
+                fail err_runtime("Cannot index ${jq_type(target)} with string \"$k\"")
+            }
+            m.get(k) catch { NotFound {} => .Null }
+        },
+        .Num(n) => {
+            let .Arr(xs) = target else {
+                fail err_runtime("Cannot index ${jq_type(target)} with number")
+            }
+            let idx = n.to_i64()
+            let actual = if idx < 0 { xs.len().to_i64() + idx } else { idx }
+            if actual >= 0 && actual.to_u64() < xs.len() {
+                value_clone(xs[actual.to_u64()])
+            } else {
+                .Null
+            }
+        },
+        .Arr(needle) => {
+            let .Arr(xs) = target else {
+                fail err_runtime("Cannot index ${jq_type(target)} with array")
+            }
+            let out: Vec<Value> = Vec.new()
+            if needle.is_empty() || needle.len() > xs.len() {
+                return .Arr(out)
+            }
+            let limit = xs.len() - needle.len() + 1
+            for i in 0..limit {
+                let ok = true
+                for j in 0..needle.len() {
+                    if !jq_equal(xs[i + j], needle[j])? {
+                        ok = false
+                        break
+                    }
+                }
+                if ok { out.push(.Num(i.to_f64())) }
+            }
+            .Arr(out)
+        },
+        _ => fail err_runtime("Cannot index ${jq_type(target)} with ${jq_type(index)}"),
+    }
+}
+
+pub fn jq_format(name: str, v: Value) -> str fails { JqErr } {
+    match name {
+        "text" => jq_to_string(v),
+        "json" => json_dump_compact(v, false),
+        "uri" => {
+            let s = jq_to_string(v)
+            std.enc.percent_encode(std.bytes.of_str(s), .Component)
+        },
+        "urid" => {
+            let s = jq_to_string(v)
+            let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(s)) catch {
+                std.Malformed { .. } => fail err_runtime("Invalid URI escape sequence"),
+            }
+            std.text.from_utf8_slice(bytes) catch {
+                std.Malformed { .. } => fail err_runtime("Invalid UTF-8 in @urid"),
+            }
+        },
+        "html" => {
+            let s = jq_to_string(v)
+            let out = ""
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                match b {
+                    '&' => out.push("&amp;"),
+                    '<' => out.push("&lt;"),
+                    '>' => out.push("&gt;"),
+                    '\'' => out.push("&apos;"),
+                    '"' => out.push("&quot;"),
+                    _ => if b < 128 {
+                        std.text.push_byte(mut out, b)
+                    } else {
+                        out.push(s[i..i + 1])
+                    },
+                }
+            }
+            out
+        },
+        "sh" => match v {
+            .Arr(xs) => {
+                let parts: Vec<str> = Vec.new()
+                for i in 0..xs.len() {
+                    parts.push(sh_escape(xs[i])?)
+                }
+                std.text.join(parts, " ")
+            },
+            _ => sh_escape(v)?,
+        },
+        "csv" => {
+            let .Arr(xs) = v else {
+                fail err_runtime("${jq_type(v)} (${jq_short_dump(v)}) cannot be csv-formatted, only array")
+            }
+            let parts: Vec<str> = Vec.new()
+            for i in 0..xs.len() {
+                match xs[i] {
+                    .Null => parts.push(""),
+                    .Bool(b) => parts.push(if b { "true" } else { "false" }),
+                    .Num(n) => parts.push(format_number(n)),
+                    .Str(s) => {
+                        let esc = s.replace("\"", "\"\"")
+                        parts.push("\"$esc\"")
+                    },
+                    other => fail err_runtime("${jq_type(other)} (${jq_short_dump(other)}) is not valid in a csv row"),
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        "tsv" => {
+            let .Arr(xs) = v else {
+                fail err_runtime("${jq_type(v)} (${jq_short_dump(v)}) cannot be tsv-formatted, only array")
+            }
+            let parts: Vec<str> = Vec.new()
+            for i in 0..xs.len() {
+                match xs[i] {
+                    .Null => parts.push(""),
+                    .Bool(b) => parts.push(if b { "true" } else { "false" }),
+                    .Num(n) => parts.push(format_number(n)),
+                    .Str(s) => {
+                        let e1 = s.replace("\\", "\\\\")
+                        let e2 = e1.replace("\t", "\\t")
+                        let e3 = e2.replace("\r", "\\r")
+                        let e4 = e3.replace("\n", "\\n")
+                        parts.push(e4)
+                    },
+                    other => fail err_runtime("${jq_type(other)} (${jq_short_dump(other)}) is not valid in a tsv row"),
+                }
+            }
+            std.text.join(parts, "\t")
+        },
+        "base64" => {
+            let s = jq_to_string(v)
+            std.enc.base64_str(std.bytes.of_str(s), .Standard)
+        },
+        "base64d" => {
+            let s = jq_to_string(v)
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch {
+                std.Malformed { .. } => fail err_runtime("string (${jq_short_dump(v)}) is not valid base64 data"),
+            }
+            std.text.from_utf8_lossy(bytes)
+        },
+        _ => fail err_runtime("@$name/0 is not defined"),
+    }
+}
+
+fn sh_escape(item: Value) -> str fails { JqErr } {
+    match item {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => format_number(n),
+        .Str(s) => {
+            let esc = s.replace("'", "'\\''")
+            "'$esc'"
+        },
+        other => fail err_runtime("${jq_type(other)} (${jq_short_dump(other)}) cannot be escaped for shell"),
+    }
+}
+
+pub fn jq_match_all(input: str, pattern: str, flags: str) -> Vec<Value> fails { JqErr } {
+    let is_global = false
+    let inline_flags = ""
+    for i in 0..flags.len() {
+        let b = flags.byte(i)
+        if b == 'g' {
+            is_global = true
+        } else if b == 'i' || b == 'm' || b == 's' {
+            std.text.push_byte(mut inline_flags, b)
+        } else if b == 'x' || b == 'l' || b == 'p' || b == 'n' {
+            // Accepted modifier (see PORT_GAPS.md)
+        } else {
+            fail err_runtime("Invalid regex modifier")
+        }
+    }
+    let full_pat = if inline_flags.is_empty() {
+        pattern.clone()
+    } else {
+        "(?$inline_flags)$pattern"
+    }
+    let opts = regex.CompileOptions {
+        unicode: true,
+        ucp: true,
+        budget: .Runtime,
+    }
+    let m = regex.Matcher.compile(full_pat, opts) catch {
+        regex.Refused { why, .. } => fail err_runtime("Regex compile error: $why"),
+    }
+    let names = m.capture_names()
+    let results: Vec<Value> = Vec.new()
+
+    if is_global {
+        let caps_list = m.captures_all(input)
+        for i in 0..caps_list.len() {
+            results.push(captures_to_value(input, caps_list[i], names))
+        }
+    } else {
+        if m.captures(input) is .Some(c) {
+            results.push(captures_to_value(input, c, names))
+        }
+    }
+    results
+}
+
+fn captures_to_value(input: str, c: regex.Captures, names: [str]) -> Value {
+    let obj: Map<str, Value> = Map.new()
+    let .Some(whole) = c.get(0) else {
+        return .Null
+    }
+    let matched_str = input[whole.lo..whole.hi].clone()
+    let cp_off = str_char_len(input[0..whole.lo])
+    let cp_len = str_char_len(matched_str)
+    obj.insert("offset", .Num(cp_off.to_f64()))
+    obj.insert("length", .Num(cp_len.to_f64()))
+    obj.insert("string", .Str(matched_str))
+
+    let caps: Vec<Value> = Vec.new()
+    let count = c.len()
+    for i in 1..count {
+        let cap_obj: Map<str, Value> = Map.new()
+        let name_val: Value = if i - 1 < names.len() && !names[i - 1].is_empty() {
+            .Str(names[i - 1].clone())
+        } else {
+            .Null
+        }
+        if c.get(i) is .Some(sp) {
+            let cs = input[sp.lo..sp.hi].clone()
+            cap_obj.insert("offset", .Num(str_char_len(input[0..sp.lo]).to_f64()))
+            cap_obj.insert("length", .Num(str_char_len(cs).to_f64()))
+            cap_obj.insert("string", .Str(cs))
+        } else {
+            cap_obj.insert("offset", .Num(-1.0))
+            cap_obj.insert("length", .Num(0.0))
+            cap_obj.insert("string", .Null)
+        }
+        cap_obj.insert("name", name_val)
+        caps.push(.Obj(cap_obj))
+    }
+    obj.insert("captures", .Arr(caps))
+    .Obj(obj)
+}
+
+pub fn jq_fromdate_iso(s: str) -> f64 fails { JqErr } {
+    let ts = std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => fail err_runtime("Invalid ISO 8601 date: \"$s\""),
+    }
+    let secs = ts.ns / 1000000000
+    secs.to_f64()
+}
+
+pub fn jq_todate_iso(sec: f64) -> str fails { JqErr } {
+    let ts = std.time.Timestamp { ns: sec.to_i64() * 1000000000 }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn jq_gmtime(sec: f64) -> Value {
+    let ts = std.time.Timestamp { ns: sec.to_i64() * 1000000000 }
+    let dt = std.time.utc(ts)
+    let wd = std.time.weekday(dt.date)
+    let wday: i64 = match wd {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+    let jan1 = std.time.date(dt.date.year, 1, 1) catch { std.Malformed { .. } => dt.date }
+    let yday = std.time.days_from_civil(dt.date) - std.time.days_from_civil(jan1)
+    let arr: Vec<Value> = Vec.new()
+    arr.push(.Num(dt.date.year.to_f64()))
+    arr.push(.Num((dt.date.month - 1).to_f64()))
+    arr.push(.Num(dt.date.day.to_f64()))
+    arr.push(.Num(dt.time.hour.to_f64()))
+    arr.push(.Num(dt.time.minute.to_f64()))
+    arr.push(.Num(dt.time.second.to_f64()))
+    arr.push(.Num(wday.to_f64()))
+    arr.push(.Num(yday.to_f64()))
+    .Arr(arr)
+}
+
+pub fn jq_mktime(arr: [Value]) -> f64 fails { JqErr } {
+    if arr.len() < 6 {
+        fail err_runtime("mktime requires broken-down time array")
+    }
+    let .Num(yf) = arr[0] else { fail err_runtime("Invalid year in mktime") }
+    let .Num(mf) = arr[1] else { fail err_runtime("Invalid month in mktime") }
+    let .Num(df) = arr[2] else { fail err_runtime("Invalid day in mktime") }
+    let .Num(hf) = arr[3] else { fail err_runtime("Invalid hour in mktime") }
+    let .Num(minf) = arr[4] else { fail err_runtime("Invalid minute in mktime") }
+    let .Num(sf) = arr[5] else { fail err_runtime("Invalid second in mktime") }
+    let .Some(mo) = std.time.Month.check((mf.to_i64() + 1).to_u8()) else { fail err_runtime("Invalid month in mktime") }
+    let .Some(dy) = std.time.Day.check(df.to_u8()) else { fail err_runtime("Invalid day in mktime") }
+    let d = std.time.date(yf.to_i32(), mo, dy) catch {
+        std.Malformed { .. } => fail err_runtime("Invalid date in mktime"),
+    }
+    let days = std.time.days_from_civil(d)
+    let total = (days * 86400) + (hf.to_i64() * 3600) + (minf.to_i64() * 60) + sf.to_i64()
+    total.to_f64()
+}
+
+pub fn jq_strftime(sec: f64, fmt: str) -> str {
+    let ts = std.time.Timestamp { ns: sec.to_i64() * 1000000000 }
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, fmt)
+}

@@ -1,0 +1,729 @@
+namespace jq_blood
+
+struct ParserState {
+    tokens: Vec<Token>,
+    pos: u64,
+    nodes: Vec<AstNode>,
+    patterns: Vec<Pattern>,
+}
+
+fn p_add_node(mut p: ParserState, move node: AstNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+fn p_add_pat(mut p: ParserState, move pat: Pattern) -> u64 {
+    let id = p.patterns.len()
+    p.patterns.push(move pat)
+    id
+}
+
+fn p_peek(p: ParserState, off: u64) -> Token {
+    let idx = p.pos + off
+    let actual = if idx < p.tokens.len() { idx } else { p.tokens.len() - 1 }
+    p.tokens[actual].clone()
+}
+
+fn p_peek_kind(p: ParserState, off: u64) -> TokenKind {
+    let idx = p.pos + off
+    let actual = if idx < p.tokens.len() { idx } else { p.tokens.len() - 1 }
+    p.tokens[actual].kind
+}
+
+fn p_peek_val(p: ParserState, off: u64) -> str {
+    let idx = p.pos + off
+    let actual = if idx < p.tokens.len() { idx } else { p.tokens.len() - 1 }
+    p.tokens[actual].value.clone()
+}
+
+fn p_advance(mut p: ParserState) -> Token {
+    let actual = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1 }
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+    }
+    p.tokens[actual].clone()
+}
+
+fn p_match_kind(mut p: ParserState, k: TokenKind) -> bool {
+    if p_peek_kind(p, 0) == k {
+        p_advance(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+fn p_match_kw(mut p: ParserState, kw: str) -> bool {
+    if p_peek_kind(p, 0) == .Keyword && p_peek_val(p, 0) == kw {
+        p_advance(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+fn p_expect_kind(mut p: ParserState, k: TokenKind, label: str) -> Token fails { JqErr } {
+    if p_peek_kind(p, 0) == k {
+        p_advance(mut p)
+    } else {
+        let tok = p_peek(p, 0)
+        fail err_syntax("Expected $label, got '${tok.value}'", tok.line, tok.col)
+    }
+}
+
+fn p_expect_kw(mut p: ParserState, kw: str) -> Token fails { JqErr } {
+    if p_peek_kind(p, 0) == .Keyword && p_peek_val(p, 0) == kw {
+        p_advance(mut p)
+    } else {
+        let tok = p_peek(p, 0)
+        fail err_syntax("Expected '$kw', got '${tok.value}'", tok.line, tok.col)
+    }
+}
+
+fn is_dot_access_next(dot_tok: Token, next_tok: Token) -> bool {
+    if dot_tok.end != next_tok.start {
+        return false
+    }
+    match next_tok.kind {
+        .Ident | .Keyword | .Str | .StrStart | .LBracket => true,
+        _ => false,
+    }
+}
+
+fn parse_assign_op(s: str) -> Option<AssignOp> {
+    match s {
+        "=" => .Some(.Set),
+        "|=" => .Some(.Update),
+        "+=" => .Some(.AddAssign),
+        "-=" => .Some(.SubAssign),
+        "*=" => .Some(.MulAssign),
+        "/=" => .Some(.DivAssign),
+        "%=" => .Some(.ModAssign),
+        "//=" => .Some(.AltAssign),
+        _ => .None,
+    }
+}
+
+fn parse_cmp_op(s: str) -> Option<BinaryOp> {
+    match s {
+        "==" => .Some(.Eq),
+        "!=" => .Some(.Ne),
+        "<" => .Some(.Lt),
+        "<=" => .Some(.Le),
+        ">" => .Some(.Gt),
+        ">=" => .Some(.Ge),
+        _ => .None,
+    }
+}
+
+fn parse_pipe(mut p: ParserState) -> u64 fails { JqErr } {
+    if p_peek_kind(p, 0) == .Keyword && p_peek_val(p, 0) == "def" {
+        return parse_def(mut p)?
+    }
+    if p_peek_kind(p, 0) == .Keyword && p_peek_val(p, 0) == "label" {
+        p_advance(mut p)
+        let vt = p_expect_kind(mut p, .Var, "variable")?
+        p_expect_kind(mut p, .Pipe, "'|'")?
+        let body = parse_pipe(mut p)?
+        return p_add_node(mut p, .Label { name: vt.value, body: body })
+    }
+
+    let left = parse_comma(mut p)?
+
+    if p_peek_kind(p, 0) == .Keyword && p_peek_val(p, 0) == "as" {
+        p_advance(mut p)
+        let pat_idxs: Vec<u64> = Vec.new()
+        pat_idxs.push(parse_pattern(mut p)?)
+        while p_peek_kind(p, 0) == .Question && p_peek_kind(p, 1) == .Op && p_peek_val(p, 1) == "//" {
+            p_advance(mut p)
+            p_advance(mut p)
+            pat_idxs.push(parse_pattern(mut p)?)
+        }
+        p_expect_kind(mut p, .Pipe, "'|'")?
+        let body = parse_pipe(mut p)?
+        return p_add_node(mut p, .As { expr: left, pat_idxs: pat_idxs, body: body })
+    }
+
+    if p_match_kind(mut p, .Pipe) {
+        let right = parse_pipe(mut p)?
+        left = p_add_node(mut p, .Pipe { left: left, right: right })
+    }
+    left
+}
+
+fn parse_def(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kw(mut p, "def")?
+    let name_tok = p_expect_kind(mut p, .Ident, "function name")?
+    let params: Vec<str> = Vec.new()
+    if p_match_kind(mut p, .LParen) {
+        if !p_match_kind(mut p, .RParen) {
+            loop () {
+                if p_peek_kind(p, 0) == .Var {
+                    let vt = p_advance(mut p)
+                    params.push("$$${vt.value}")
+                } else {
+                    let it = p_expect_kind(mut p, .Ident, "parameter name")?
+                    params.push(it.value)
+                }
+                if !p_match_kind(mut p, .Semicolon) {
+                    break
+                }
+            }
+            p_expect_kind(mut p, .RParen, "')'")?
+        }
+    }
+    p_expect_kind(mut p, .Colon, "':'")?
+    let body = parse_pipe(mut p)?
+    p_expect_kind(mut p, .Semicolon, "';'")?
+    let rest = parse_pipe(mut p)?
+    p_add_node(mut p, .Def { name: name_tok.value, params: params, body: body, rest: rest })
+}
+
+fn parse_pattern(mut p: ParserState) -> u64 fails { JqErr } {
+    if p_peek_kind(p, 0) == .Var {
+        let vt = p_advance(mut p)
+        return p_add_pat(mut p, .Var(vt.value))
+    }
+    if p_match_kind(mut p, .LBracket) {
+        let items: Vec<u64> = Vec.new()
+        if !p_match_kind(mut p, .RBracket) {
+            loop () {
+                items.push(parse_pattern(mut p)?)
+                if !p_match_kind(mut p, .Comma) {
+                    break
+                }
+            }
+            p_expect_kind(mut p, .RBracket, "']'")?
+        }
+        return p_add_pat(mut p, .Arr(items))
+    }
+    if p_match_kind(mut p, .LBrace) {
+        let entries: Vec<ObjPatEntry> = Vec.new()
+        if !p_match_kind(mut p, .RBrace) {
+            loop () {
+                let k = p_peek_kind(p, 0)
+                if k == .Var {
+                    let vt = p_advance(mut p)
+                    if p_match_kind(mut p, .Colon) {
+                        let pid = parse_pattern(mut p)?
+                        entries.push(ObjPatEntry { key: vt.value.clone(), pat_idx: pid, key_var: .Some(vt.value) })
+                    } else {
+                        let vname = vt.value.clone()
+                        let pid = p_add_pat(mut p, .Var(vt.value))
+                        entries.push(ObjPatEntry { key: vname, pat_idx: pid, key_var: .None })
+                    }
+                } else if k == .Ident || k == .Keyword || k == .Str {
+                    let kt = p_advance(mut p)
+                    p_expect_kind(mut p, .Colon, "':'")?
+                    let pid = parse_pattern(mut p)?
+                    entries.push(ObjPatEntry { key: kt.value, pat_idx: pid, key_var: .None })
+                } else {
+                    let tok = p_peek(p, 0)
+                    fail err_syntax("Invalid object destructuring key '${tok.value}'", tok.line, tok.col)
+                }
+                if !p_match_kind(mut p, .Comma) {
+                    break
+                }
+            }
+            p_expect_kind(mut p, .RBrace, "'}'")?
+        }
+        return p_add_pat(mut p, .Obj(entries))
+    }
+    let tok = p_peek(p, 0)
+    fail err_syntax("Expected pattern, got '${tok.value}'", tok.line, tok.col)
+}
+
+fn parse_comma(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_assign(mut p)?
+    while p_match_kind(mut p, .Comma) {
+        let right = parse_assign(mut p)?
+        left = p_add_node(mut p, .Comma { left: left, right: right })
+    }
+    left
+}
+
+fn parse_assign(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_alt(mut p)?
+    if p_peek_kind(p, 0) == .Op {
+        if parse_assign_op(p_peek_val(p, 0)) is .Some(op) {
+            p_advance(mut p)
+            let right = parse_assign(mut p)?
+            return p_add_node(mut p, .Assign { op: op, left: left, right: right })
+        }
+    }
+    left
+}
+
+fn parse_alt(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_or(mut p)?
+    while p_peek_kind(p, 0) == .Op && p_peek_val(p, 0) == "//" {
+        p_advance(mut p)
+        let right = parse_or(mut p)?
+        left = p_add_node(mut p, .Binary { op: .Alt, left: left, right: right })
+    }
+    left
+}
+
+fn parse_or(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_and(mut p)?
+    while p_match_kw(mut p, "or") {
+        let right = parse_and(mut p)?
+        left = p_add_node(mut p, .Binary { op: .Or, left: left, right: right })
+    }
+    left
+}
+
+fn parse_and(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_compare(mut p)?
+    while p_match_kw(mut p, "and") {
+        let right = parse_compare(mut p)?
+        left = p_add_node(mut p, .Binary { op: .And, left: left, right: right })
+    }
+    left
+}
+
+fn parse_compare(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_add(mut p)?
+    while p_peek_kind(p, 0) == .Op {
+        let .Some(op) = parse_cmp_op(p_peek_val(p, 0)) else { break }
+        p_advance(mut p)
+        let right = parse_add(mut p)?
+        left = p_add_node(mut p, .Binary { op: op, left: left, right: right })
+    }
+    left
+}
+
+fn parse_add(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_mul(mut p)?
+    while p_peek_kind(p, 0) == .Op {
+        let v = p_peek_val(p, 0)
+        if v == "+" {
+            p_advance(mut p)
+            let right = parse_mul(mut p)?
+            left = p_add_node(mut p, .Binary { op: .Add, left: left, right: right })
+        } else if v == "-" {
+            p_advance(mut p)
+            let right = parse_mul(mut p)?
+            left = p_add_node(mut p, .Binary { op: .Sub, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_mul(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_unary(mut p)?
+    while p_peek_kind(p, 0) == .Op {
+        let v = p_peek_val(p, 0)
+        if v == "*" {
+            p_advance(mut p)
+            let right = parse_unary(mut p)?
+            left = p_add_node(mut p, .Binary { op: .Mul, left: left, right: right })
+        } else if v == "/" {
+            p_advance(mut p)
+            let right = parse_unary(mut p)?
+            left = p_add_node(mut p, .Binary { op: .Div, left: left, right: right })
+        } else if v == "%" {
+            p_advance(mut p)
+            let right = parse_unary(mut p)?
+            left = p_add_node(mut p, .Binary { op: .Mod, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_unary(mut p: ParserState) -> u64 fails { JqErr } {
+    if p_peek_kind(p, 0) == .Op && p_peek_val(p, 0) == "-" {
+        p_advance(mut p)
+        let inner = parse_unary(mut p)?
+        return p_add_node(mut p, .Neg(inner))
+    }
+    parse_postfix(mut p)?
+}
+
+fn parse_bracket_suffix(mut p: ParserState, expr: u64) -> u64 fails { JqErr } {
+    p_expect_kind(mut p, .LBracket, "'['")?
+    if p_match_kind(mut p, .RBracket) {
+        let opt = p_match_kind(mut p, .Question)
+        return p_add_node(mut p, .Iterate { expr: expr, optional: opt })
+    }
+    if p_match_kind(mut p, .Colon) {
+        let end_n = parse_pipe(mut p)?
+        p_expect_kind(mut p, .RBracket, "']'")?
+        let opt = p_match_kind(mut p, .Question)
+        return p_add_node(mut p, .Slice { expr: expr, start: .None, end: .Some(end_n), optional: opt })
+    }
+    let first = parse_pipe(mut p)?
+    if p_match_kind(mut p, .Colon) {
+        if p_match_kind(mut p, .RBracket) {
+            let opt = p_match_kind(mut p, .Question)
+            return p_add_node(mut p, .Slice { expr: expr, start: .Some(first), end: .None, optional: opt })
+        }
+        let end_n = parse_pipe(mut p)?
+        p_expect_kind(mut p, .RBracket, "']'")?
+        let opt = p_match_kind(mut p, .Question)
+        return p_add_node(mut p, .Slice { expr: expr, start: .Some(first), end: .Some(end_n), optional: opt })
+    }
+    p_expect_kind(mut p, .RBracket, "']'")?
+    let opt = p_match_kind(mut p, .Question)
+    p_add_node(mut p, .Index { expr: expr, index: first, optional: opt })
+}
+
+fn parse_string_interp(mut p: ParserState) -> u64 fails { JqErr } {
+    let start_tok = p_expect_kind(mut p, .StrStart, "interpolated string")?
+    let parts: Vec<StringPart> = Vec.new()
+    if !start_tok.value.is_empty() {
+        parts.push(.Text(start_tok.value))
+    }
+    loop () {
+        let expr_id = parse_pipe(mut p)?
+        parts.push(.Expr(expr_id))
+        let nt = p_peek(p, 0)
+        if nt.kind == .StrMid {
+            p_advance(mut p)
+            if !nt.value.is_empty() {
+                parts.push(.Text(nt.value))
+            }
+        } else if nt.kind == .StrEnd {
+            p_advance(mut p)
+            if !nt.value.is_empty() {
+                parts.push(.Text(nt.value))
+            }
+            break
+        } else {
+            fail err_syntax("Unterminated string interpolation, got '${nt.value}'", nt.line, nt.col)
+        }
+    }
+    p_add_node(mut p, .StringInterp(parts))
+}
+
+fn parse_postfix(mut p: ParserState) -> u64 fails { JqErr } {
+    let expr = parse_primary(mut p)?
+    loop () {
+        if p_peek_kind(p, 0) == .Dot {
+            let dot_tok = p_peek(p, 0)
+            let next_tok = p_peek(p, 1)
+            if !is_dot_access_next(dot_tok, next_tok) {
+                break
+            }
+            match next_tok.kind {
+                .Ident | .Keyword | .Str => {
+                    p_advance(mut p)
+                    let name_tok = p_advance(mut p)
+                    let opt = p_match_kind(mut p, .Question)
+                    expr = p_add_node(mut p, .Field { expr: expr, name: name_tok.value, optional: opt })
+                    continue
+                },
+                .StrStart => {
+                    p_advance(mut p)
+                    let kn = parse_string_interp(mut p)?
+                    let opt = p_match_kind(mut p, .Question)
+                    expr = p_add_node(mut p, .Index { expr: expr, index: kn, optional: opt })
+                    continue
+                },
+                .LBracket => {
+                    p_advance(mut p)
+                    expr = parse_bracket_suffix(mut p, expr)?
+                    continue
+                },
+                _ => break,
+            }
+        }
+        if p_peek_kind(p, 0) == .LBracket {
+            expr = parse_bracket_suffix(mut p, expr)?
+            continue
+        }
+        if p_match_kind(mut p, .Question) {
+            expr = p_add_node(mut p, .Optional(expr))
+            continue
+        }
+        break
+    }
+    expr
+}
+
+fn parse_obj_value(mut p: ParserState) -> u64 fails { JqErr } {
+    let left = parse_assign(mut p)?
+    while p_match_kind(mut p, .Pipe) {
+        let right = parse_assign(mut p)?
+        left = p_add_node(mut p, .Pipe { left: left, right: right })
+    }
+    left
+}
+
+fn parse_object(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kind(mut p, .LBrace, "'{'")?
+    let entries: Vec<ObjEntry> = Vec.new()
+    if !p_match_kind(mut p, .RBrace) {
+        loop () {
+            if p_peek_kind(p, 0) == .RBrace {
+                break
+            }
+            let k = p_peek_kind(p, 0)
+            if k == .Var {
+                let vt = p_advance(mut p)
+                let kn = p_add_node(mut p, .Lit(.Str(vt.value.clone())))
+                let vn = if p_match_kind(mut p, .Colon) {
+                    parse_obj_value(mut p)?
+                } else {
+                    p_add_node(mut p, .Var(vt.value))
+                }
+                entries.push(.Pair { key: kn, value: vn })
+            } else if k == .LParen {
+                p_advance(mut p)
+                let kn = parse_pipe(mut p)?
+                p_expect_kind(mut p, .RParen, "')'")?
+                p_expect_kind(mut p, .Colon, "':'")?
+                let vn = parse_obj_value(mut p)?
+                entries.push(.Pair { key: kn, value: vn })
+            } else if k == .StrStart {
+                let kn = parse_string_interp(mut p)?
+                p_expect_kind(mut p, .Colon, "':'")?
+                let vn = parse_obj_value(mut p)?
+                entries.push(.Pair { key: kn, value: vn })
+            } else if k == .Str || k == .Ident || k == .Keyword {
+                let kt = p_advance(mut p)
+                if p_match_kind(mut p, .Colon) {
+                    let kn = p_add_node(mut p, .Lit(.Str(kt.value)))
+                    let vn = parse_obj_value(mut p)?
+                    entries.push(.Pair { key: kn, value: vn })
+                } else {
+                    entries.push(.Shorthand(kt.value))
+                }
+            } else {
+                let tok = p_peek(p, 0)
+                fail err_syntax("Invalid object key '${tok.value}'", tok.line, tok.col)
+            }
+            if !p_match_kind(mut p, .Comma) {
+                break
+            }
+        }
+        p_expect_kind(mut p, .RBrace, "'}'")?
+    }
+    p_add_node(mut p, .Obj(entries))
+}
+
+fn parse_if(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kw(mut p, "if")?
+    let branches: Vec<IfBranch> = Vec.new()
+    let c0 = parse_pipe(mut p)?
+    p_expect_kw(mut p, "then")?
+    let t0 = parse_pipe(mut p)?
+    branches.push(IfBranch { cond: c0, then_node: t0 })
+
+    while p_match_kw(mut p, "elif") {
+        let ce = parse_pipe(mut p)?
+        p_expect_kw(mut p, "then")?
+        let te = parse_pipe(mut p)?
+        branches.push(IfBranch { cond: ce, then_node: te })
+    }
+
+    let else_n = if p_match_kw(mut p, "else") {
+        parse_pipe(mut p)?
+    } else {
+        p_add_node(mut p, .Identity)
+    }
+    p_expect_kw(mut p, "end")?
+    p_add_node(mut p, .If { branches: branches, else_node: else_n })
+}
+
+fn parse_try(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kw(mut p, "try")?
+    let body = parse_unary(mut p)?
+    let catch_n: Option<u64> = if p_match_kw(mut p, "catch") {
+        .Some(parse_unary(mut p)?)
+    } else {
+        .None
+    }
+    p_add_node(mut p, .Try { body: body, catch_node: catch_n })
+}
+
+fn parse_reduce(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kw(mut p, "reduce")?
+    let expr = parse_assign(mut p)?
+    p_expect_kw(mut p, "as")?
+    let pat = parse_pattern(mut p)?
+    p_expect_kind(mut p, .LParen, "'('")?
+    let init = parse_pipe(mut p)?
+    p_expect_kind(mut p, .Semicolon, "';'")?
+    let update = parse_pipe(mut p)?
+    p_expect_kind(mut p, .RParen, "')'")?
+    p_add_node(mut p, .Reduce { expr: expr, pat_idx: pat, init: init, update: update })
+}
+
+fn parse_foreach(mut p: ParserState) -> u64 fails { JqErr } {
+    p_expect_kw(mut p, "foreach")?
+    let expr = parse_assign(mut p)?
+    p_expect_kw(mut p, "as")?
+    let pat = parse_pattern(mut p)?
+    p_expect_kind(mut p, .LParen, "'('")?
+    let init = parse_pipe(mut p)?
+    p_expect_kind(mut p, .Semicolon, "';'")?
+    let update = parse_pipe(mut p)?
+    let extract: Option<u64> = if p_match_kind(mut p, .Semicolon) {
+        .Some(parse_pipe(mut p)?)
+    } else {
+        .None
+    }
+    p_expect_kind(mut p, .RParen, "')'")?
+    p_add_node(mut p, .Foreach { expr: expr, pat_idx: pat, init: init, update: update, extract: extract })
+}
+
+fn parse_primary(mut p: ParserState) -> u64 fails { JqErr } {
+    let tok = p_peek(p, 0)
+    match tok.kind {
+        .DotDot => {
+            p_advance(mut p)
+            p_add_node(mut p, .RecurseDesc)
+        },
+        .Dot => {
+            let next_tok = p_peek(p, 1)
+            if is_dot_access_next(tok, next_tok) {
+                match next_tok.kind {
+                    .Ident | .Keyword | .Str => {
+                        p_advance(mut p)
+                        let nt = p_advance(mut p)
+                        let opt = p_match_kind(mut p, .Question)
+                        let id_n = p_add_node(mut p, .Identity)
+                        return p_add_node(mut p, .Field { expr: id_n, name: nt.value, optional: opt })
+                    },
+                    .StrStart => {
+                        p_advance(mut p)
+                        let kn = parse_string_interp(mut p)?
+                        let opt = p_match_kind(mut p, .Question)
+                        let id_n = p_add_node(mut p, .Identity)
+                        return p_add_node(mut p, .Index { expr: id_n, index: kn, optional: opt })
+                    },
+                    .LBracket => {
+                        p_advance(mut p)
+                        let id_n = p_add_node(mut p, .Identity)
+                        return parse_bracket_suffix(mut p, id_n)?
+                    },
+                    _ => (),
+                }
+            }
+            p_advance(mut p)
+            p_add_node(mut p, .Identity)
+        },
+        .Number => {
+            p_advance(mut p)
+            let n = std.num.parse_f64(tok.value) catch {
+                std.Malformed { .. } => fail err_syntax("Invalid number '${tok.value}'", tok.line, tok.col),
+            }
+            p_add_node(mut p, .Lit(.Num(n)))
+        },
+        .Str => {
+            p_advance(mut p)
+            p_add_node(mut p, .Lit(.Str(tok.value)))
+        },
+        .StrStart => parse_string_interp(mut p)?,
+        .Var => {
+            p_advance(mut p)
+            p_add_node(mut p, .Var(tok.value))
+        },
+        .Format => {
+            p_advance(mut p)
+            let tpl: Option<u64> = if p_peek_kind(p, 0) == .Str {
+                let st = p_advance(mut p)
+                .Some(p_add_node(mut p, .Lit(.Str(st.value))))
+            } else if p_peek_kind(p, 0) == .StrStart {
+                .Some(parse_string_interp(mut p)?)
+            } else {
+                .None
+            }
+            p_add_node(mut p, .Format { name: tok.value, template: tpl })
+        },
+        .LParen => {
+            p_advance(mut p)
+            let inner = parse_pipe(mut p)?
+            p_expect_kind(mut p, .RParen, "')'")?
+            inner
+        },
+        .LBracket => {
+            p_advance(mut p)
+            if p_match_kind(mut p, .RBracket) {
+                return p_add_node(mut p, .Arr(.None))
+            }
+            let body = parse_pipe(mut p)?
+            p_expect_kind(mut p, .RBracket, "']'")?
+            p_add_node(mut p, .Arr(.Some(body)))
+        },
+        .LBrace => parse_object(mut p)?,
+        .Keyword => match tok.value {
+            "true" => {
+                p_advance(mut p)
+                p_add_node(mut p, .Lit(.Bool(true)))
+            },
+            "false" => {
+                p_advance(mut p)
+                p_add_node(mut p, .Lit(.Bool(false)))
+            },
+            "null" => {
+                p_advance(mut p)
+                p_add_node(mut p, .Lit(.Null))
+            },
+            "empty" => {
+                p_advance(mut p)
+                p_add_node(mut p, .Empty)
+            },
+            "if" => parse_if(mut p)?,
+            "try" => parse_try(mut p)?,
+            "reduce" => parse_reduce(mut p)?,
+            "foreach" => parse_foreach(mut p)?,
+            "break" => {
+                p_advance(mut p)
+                let vt = p_expect_kind(mut p, .Var, "variable")?
+                p_add_node(mut p, .Break(vt.value))
+            },
+            "def" => parse_def(mut p)?,
+            "label" => {
+                p_advance(mut p)
+                let vt = p_expect_kind(mut p, .Var, "variable")?
+                p_expect_kind(mut p, .Pipe, "'|'")?
+                let body = parse_pipe(mut p)?
+                p_add_node(mut p, .Label { name: vt.value, body: body })
+            },
+            _ => fail err_syntax("Unexpected keyword '${tok.value}'", tok.line, tok.col),
+        },
+        .Ident => {
+            p_advance(mut p)
+            let args: Vec<u64> = Vec.new()
+            if p_match_kind(mut p, .LParen) {
+                if !p_match_kind(mut p, .RParen) {
+                    loop () {
+                        args.push(parse_pipe(mut p)?)
+                        if !p_match_kind(mut p, .Semicolon) {
+                            break
+                        }
+                    }
+                    p_expect_kind(mut p, .RParen, "')'")?
+                }
+            }
+            p_add_node(mut p, .Call { name: tok.value, args: args })
+        },
+        _ => fail err_syntax("Unexpected token '${tok.value}'", tok.line, tok.col),
+    }
+}
+
+pub fn parse_filter(source: str) -> Program fails { JqErr } {
+    if source.trim().is_empty() {
+        fail err_syntax("Empty filter expression", 1, 1)
+    }
+    let tokens = tokenize(source)?
+    let p = ParserState {
+        tokens: tokens,
+        pos: 0,
+        nodes: Vec.new(),
+        patterns: Vec.new(),
+    }
+    let root = parse_pipe(mut p)?
+    if p_peek_kind(p, 0) != .Eof {
+        let tok = p_peek(p, 0)
+        fail err_syntax("Unexpected token '${tok.value}'", tok.line, tok.col)
+    }
+    Program { nodes: p.nodes, patterns: p.patterns, root: root }
+}

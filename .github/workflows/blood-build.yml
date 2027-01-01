@@ -1,0 +1,10 @@
+name: blood-build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: curl -fsSL https://blood-lang.org/install.sh | sh
+      - run: export PATH="$HOME/.blood/bin:$PATH" && env -C jq_blood blood check && env -C jq_blood blood test --engine vm && env -C jq_blood blood build

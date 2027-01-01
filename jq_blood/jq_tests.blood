@@ -1,0 +1,256 @@
+namespace jq_blood
+
+fn jq_eval_compact(filter: str, input: str) -> str {
+    let opts = default_options()
+    opts.compact = true
+    let res = run_jq(filter, input, opts)
+    assert res.error is .None
+    res.formatted
+}
+
+fn jq_eval_raw(filter: str, input: str) -> str {
+    let opts = default_options()
+    opts.raw_output = true
+    let res = run_jq(filter, input, opts)
+    assert res.error is .None
+    res.formatted
+}
+
+test "identity and basic indexing" {
+    assert jq_eval_compact(".", "{\"a\":1}") == "{\"a\":1}"
+    assert jq_eval_compact(".a", "{\"a\":42}") == "42"
+    assert jq_eval_compact(".a.b[1]", "{\"a\":{\"b\":[10,20,30]}}") == "20"
+    assert jq_eval_compact(".[-1]", "[1,2,3]") == "3"
+    assert jq_eval_compact(".[1:3]", "[0,1,2,3,4]") == "[1,2]"
+    assert jq_eval_compact(".a.b?", "42") == ""
+}
+
+test "pipes, commas, constructors" {
+    assert jq_eval_compact(".[]", "[1,2,3]") == "1\n2\n3"
+    assert jq_eval_compact(".a, .b", "{\"a\":1,\"b\":2}") == "1\n2"
+    assert jq_eval_compact("[.a, .b]", "{\"a\":1,\"b\":2}") == "[1,2]"
+    assert jq_eval_compact("{x: .a, y: (.b + 1)}", "{\"a\":1,\"b\":2}") == "{\"x\":1,\"y\":3}"
+    assert jq_eval_compact("{a, b}", "{\"a\":1,\"b\":2,\"c\":3}") == "{\"a\":1,\"b\":2}"
+    assert jq_eval_compact("{a: (1,2), b: 3}", "null") == "{\"a\":1,\"b\":3}\n{\"a\":2,\"b\":3}"
+}
+
+test "arithmetic, comparison, boolean, alt" {
+    assert jq_eval_compact("1 + 2 * 3", "null") == "7"
+    assert jq_eval_compact("7 % 4", "null") == "3"
+    assert jq_eval_compact("\"hi\" * 3", "null") == "\"hihihi\""
+    assert jq_eval_compact("{\"a\":1,\"b\":{\"x\":1}} * {\"b\":{\"y\":2},\"c\":3}", "null") == "{\"a\":1,\"b\":{\"x\":1,\"y\":2},\"c\":3}"
+    assert jq_eval_compact("null // 5", "null") == "5"
+    assert jq_eval_compact("false // 5", "null") == "5"
+    assert jq_eval_compact("0 // 5", "null") == "0"
+    assert jq_eval_compact("1 < 2 and 2 <= 2 and 3 > 1", "null") == "true"
+}
+
+test "def closures and recursion" {
+    assert jq_eval_compact("def double: . * 2; [1,2,3] | map(double)", "null") == "[2,4,6]"
+    assert jq_eval_compact("def fact: if . <= 1 then 1 else . * ((. - 1) | fact) end; fact", "5") == "120"
+    assert jq_eval_compact("def addvalue(f): . + [f]; map(addvalue(1))", "[[1],[2]]") == "[[1,1],[2,1]]"
+}
+
+test "destructuring, if/elif/else, try/catch" {
+    assert jq_eval_compact(". as [$$a, $$b] | $$a + $$b", "[3,4]") == "7"
+    assert jq_eval_compact(". as {x: $$x, y: $$y} | $$x * $$y", "{\"x\":3,\"y\":5}") == "15"
+    assert jq_eval_compact("if . > 0 then \"pos\" elif . < 0 then \"neg\" else \"zero\" end", "-2") == "\"neg\""
+    assert jq_eval_compact("try (1 / 0) catch \"err\"", "null") == "\"err\""
+}
+
+test "reduce, foreach, label/break" {
+    assert jq_eval_compact("reduce .[] as $$x (0; . + $$x)", "[1,2,3,4]") == "10"
+    assert jq_eval_compact("[foreach .[] as $$x (0; . + $$x)]", "[1,2,3]") == "[1,3,6]"
+    assert jq_eval_compact("[label $$out | foreach .[] as $$x (0; . + $$x; if . > 5 then break $$out else . end)]", "[1,2,3,4]") == "[1,3]"
+}
+
+test "assignments, paths, walk" {
+    assert jq_eval_compact(".a = 2", "{\"a\":1,\"b\":3}") == "{\"a\":2,\"b\":3}"
+    assert jq_eval_compact(".a |= . + 10", "{\"a\":1}") == "{\"a\":11}"
+    assert jq_eval_compact(".a += 5", "{\"a\":2}") == "{\"a\":7}"
+    assert jq_eval_compact("del(.b)", "{\"a\":1,\"b\":2}") == "{\"a\":1}"
+    assert jq_eval_compact("setpath([\"a\",1]; 99)", "{\"a\":[0,1,2]}") == "{\"a\":[0,99,2]}"
+    assert jq_eval_compact("getpath([\"a\",1])", "{\"a\":[10,20]}") == "20"
+    assert jq_eval_compact("walk(if type == \"number\" then . * 2 else . end)", "{\"a\":[1,2],\"b\":3}") == "{\"a\":[2,4],\"b\":6}"
+}
+
+test "collections and entries" {
+    assert jq_eval_compact("map(select(. > 2))", "[1,2,3,4]") == "[3,4]"
+    assert jq_eval_compact("sort_by(.k)", "[{\"k\":2},{\"k\":1}]") == "[{\"k\":1},{\"k\":2}]"
+    assert jq_eval_compact("group_by(.k) | map(length)", "[{\"k\":1},{\"k\":2},{\"k\":1}]") == "[2,1]"
+    assert jq_eval_compact("unique", "[3,1,2,1,3]") == "[1,2,3]"
+    assert jq_eval_compact("flatten(1)", "[[1,[2]],[3]]") == "[1,[2],3]"
+    assert jq_eval_compact("transpose", "[[1,2],[3,4]]") == "[[1,3],[2,4]]"
+    assert jq_eval_compact("with_entries(.value += 1)", "{\"a\":1,\"b\":2}") == "{\"a\":2,\"b\":3}"
+}
+
+test "strings, interpolation, formatters" {
+    assert jq_eval_raw("\"hello \\(.name)\"", "{\"name\":\"jq\"}") == "hello jq"
+    assert jq_eval_raw("@base64", "\"hello\"") == "aGVsbG8="
+    assert jq_eval_raw("@base64d", "\"aGVsbG8=\"") == "hello"
+    assert jq_eval_raw("@uri", "\"a b&c\"") == "a%20b%26c"
+    assert jq_eval_raw("@csv", "[\"a,b\",1,true]") == "\"a,b\",1,true"
+    assert jq_eval_raw("@html", "\"<a>&b\"") == "&lt;a&gt;&amp;b"
+    assert jq_eval_raw("@json", "{\"a\":1}") == "{\"a\":1}"
+    assert jq_eval_compact("ascii_upcase", "\"hello\"") == "\"HELLO\""
+    assert jq_eval_compact("ascii_downcase", "\"HELLO\"") == "\"hello\""
+}
+
+test "regex operations" {
+    assert jq_eval_compact("test(\"^foo[0-9]+$$\")", "\"foo42\"") == "true"
+    assert jq_eval_compact("test(\"FOO\"; \"i\")", "\"foo\"") == "true"
+    assert jq_eval_compact("capture(\"(?<a>[a-z]+)-(?<b>[0-9]+)\")", "\"item-7\"") == "{\"a\":\"item\",\"b\":\"7\"}"
+    assert jq_eval_compact("[scan(\"[0-9]+\")]", "\"a1b22c333\"") == "[\"1\",\"22\",\"333\"]"
+    assert jq_eval_compact("sub(\"[0-9]+\"; \"X\")", "\"a1b2\"") == "\"aXb2\""
+    assert jq_eval_compact("gsub(\"[0-9]+\"; \"X\")", "\"a1b2\"") == "\"aXbX\""
+}
+
+test "dates and math" {
+    assert jq_eval_compact("fromdateiso8601", "\"2024-01-01T00:00:00Z\"") == "1704067200"
+    assert jq_eval_compact("todateiso8601", "1704067200") == "\"2024-01-01T00:00:00Z\""
+    assert jq_eval_compact("gmtime | mktime", "1704067200") == "1704067200"
+    assert jq_eval_compact("strftime(\"%Y-%m-%d\")", "1704067200") == "\"2024-01-01\""
+    assert jq_eval_compact("(9 | sqrt) + (2.7 | floor) + (2.1 | ceil)", "null") == "8"
+}
+
+test "cli options and exit codes" {
+    let o_slurp = default_options()
+    o_slurp.slurp = true
+    o_slurp.compact = true
+    assert run_jq("add", "1 2 3 4", o_slurp).formatted == "10"
+
+    let o_raw = default_options()
+    o_raw.raw_input = true
+    o_raw.compact = true
+    assert run_jq(".", "a\nb\n", o_raw).formatted == "\"a\"\n\"b\""
+
+    let o_sort = default_options()
+    o_sort.sort_keys = true
+    o_sort.compact = true
+    assert run_jq(".", "{\"b\":1,\"a\":2}", o_sort).formatted == "{\"a\":2,\"b\":1}"
+
+    let o_ascii = default_options()
+    o_ascii.ascii_output = true
+    o_ascii.compact = true
+    assert run_jq(".", "\"é\"", o_ascii).formatted == "\"\\u00e9\""
+    assert jq_eval_raw(".", "\"\\u00e9\"") == "é"
+
+    let o_args = default_options()
+    o_args.null_input = true
+    o_args.compact = true
+    o_args.args.insert("name", "bob")
+    o_args.arg_json.insert("n", .Num(3.0))
+    assert run_jq("{name: $$name, n: $$n}", "", o_args).formatted == "{\"name\":\"bob\",\"n\":3}"
+
+    let o_stream = default_options()
+    o_stream.stream = true
+    o_stream.compact = true
+    assert run_jq(".", "{\"a\":[1]}", o_stream).formatted == "[[\"a\",0],1]\n[[\"a\",0]]\n[[\"a\"]]"
+
+    let o_e = default_options()
+    o_e.exit_status = true
+    assert run_jq("false", "null", o_e).exit_code == 1
+    assert run_jq("true", "null", o_e).exit_code == 0
+    assert run_jq("empty", "null", o_e).exit_code == 4
+
+    assert run_jq("1 +", "null", default_options()).exit_code == 3
+    assert run_jq(".", "{bad", default_options()).exit_code == 4
+    assert run_jq("error(\"boom\")", "null", default_options()).exit_code == 5
+}
+
+test "golden pipes, commas, map/select, formatting" {
+    assert jq_eval_compact("   ", "{\"a\":1}") == ""
+    assert jq_eval_compact("(.a, .b) | . + 1", "{\"a\":1,\"b\":2}") == "2\n3"
+    assert jq_eval_compact("map(select(.v != null and .v > 1)) | map(.v)", "[{\"v\":1},{\"v\":null},{\"v\":3},{\"v\":2}]") == "[3,2]"
+    assert jq_eval_compact(".", "1 2 3") == "1\n2\n3"
+    assert jq_eval_raw("fromjson | tojson", "\"{\\\"a\\\":1}\"") == "{\"a\":1}"
+
+    let o_join = default_options()
+    o_join.join_output = true
+    assert run_jq(".[]", "[\"a\",\"b\",\"c\"]", o_join).formatted == "abc"
+
+    let o_rs = default_options()
+    o_rs.raw_input = true
+    o_rs.slurp = true
+    o_rs.compact = true
+    assert run_jq(".", "line1\nline2\n", o_rs).formatted == "\"line1\\nline2\\n\""
+
+    let o_i4 = default_options()
+    o_i4.indent = 4
+    assert run_jq(".", "{\"a\":1}", o_i4).formatted == "{\n    \"a\": 1\n}"
+
+    let o_tab = default_options()
+    o_tab.tab_indent = true
+    assert run_jq(".", "{\"a\":1}", o_tab).formatted == "{\n\t\"a\": 1\n}"
+
+    let o_stream = default_options()
+    o_stream.stream = true
+    o_stream.compact = true
+    assert run_jq(".", "{\"a\":[],\"b\":{}}", o_stream).formatted == "[[\"a\"],[]]\n[[\"b\"],{}]\n[[\"b\"]]"
+}
+
+test "golden @ formatters" {
+    assert jq_eval_raw("@tsv", "[\"a\\tb\",\"c\\nd\",1,null,true]") == "a\\tb\tc\\nd\t1\t\ttrue"
+    assert jq_eval_raw("@csv", "[\"a\\\"b,c\",null,false,42]") == "\"a\"\"b,c\",,false,42"
+    assert jq_eval_raw("@sh", "[\"it's\",\"ok\"]") == "'it'\\''s' 'ok'"
+    assert jq_eval_raw("@html", "\"<a href=\\\"x\\\">&'y\"") == "&lt;a href=&quot;x&quot;&gt;&amp;&apos;y"
+    assert jq_eval_raw("@uri", "\"a+b c/d?e=f&g=é\"") == "a%2Bb%20c%2Fd%3Fe%3Df%26g%3D%C3%A9"
+    assert jq_eval_raw("@uri", "\"a é\"") == "a%20%C3%A9"
+    assert jq_eval_raw("@text", "123") == "123"
+    assert jq_eval_raw("@json", "\"hi\\n\"") == "\"hi\\n\""
+    assert jq_eval_raw("@base64", "\"café\"") == "Y2Fmw6k="
+    assert jq_eval_raw("@base64d", "\"aGVsbG8=\"") == "hello"
+}
+
+test "golden exit codes and malformed json" {
+    let opts = default_options()
+    opts.compact = true
+
+    let r_halt = run_jq("halt", "null", opts)
+    assert r_halt.exit_code == 0
+    assert r_halt.error is .None
+
+    let r_he7 = run_jq("halt_error(7)", "\"bad\"", opts)
+    assert r_he7.exit_code == 7
+    assert r_he7.error is .Some("bad")
+
+    let r_hed = run_jq("halt_error", "\"bad\"", opts)
+    assert r_hed.exit_code == 5
+    assert r_hed.error is .Some("bad")
+
+    let r_he_empty = run_jq("halt_error(3)", "\"\"", opts)
+    assert r_he_empty.exit_code == 3
+    assert r_he_empty.error is .None
+
+    assert run_jq("1 / 0", "null", opts).exit_code == 5
+    assert run_jq("if true then 1", "null", opts).exit_code == 3
+
+    assert run_jq(".", "[1,2,]", opts).exit_code == 4
+    assert run_jq(".", "01", opts).exit_code == 4
+    assert run_jq(".", "\"abc", opts).exit_code == 4
+    assert run_jq(".", "{\"a\":1", opts).exit_code == 4
+    assert run_jq(".", "\"\\q\"", opts).exit_code == 4
+    assert run_jq(".", "tru", opts).exit_code == 4
+
+    let o_e = default_options()
+    o_e.exit_status = true
+    o_e.compact = true
+    assert run_jq("null", "null", o_e).exit_code == 1
+    assert run_jq("0", "null", o_e).exit_code == 0
+    assert run_jq("{}", "null", o_e).exit_code == 0
+    assert run_jq("[]", "null", o_e).exit_code == 0
+    assert run_jq("true, false", "null", o_e).exit_code == 1
+}
+
+test "golden regex utf8 and parity gaps" {
+    assert jq_eval_compact("[splits(\",\\\\s*\")]", "\"a, b,c\"") == "[\"a\",\"b\",\"c\"]"
+    assert jq_eval_compact("match(\"b\") | .offset", "\"ééb\"") == "2"
+    assert jq_eval_compact("test(\"abc\"; \"x\")", "\"abc\"") == "true"
+    assert jq_eval_compact("test(\"a\"; \"l\")", "\"a\"") == "true"
+    assert jq_eval_compact("test(\"a\"; \"p\")", "\"a\"") == "true"
+    assert jq_eval_compact("test(\"a\"; \"n\")", "\"a\"") == "true"
+    assert jq_eval_compact("env", "null") == "{}"
+    assert jq_eval_compact("gmtime == localtime", "1704067200") == "true"
+    assert jq_eval_compact("strflocaltime(\"%Y-%m-%d\")", "1704067200") == "\"2024-01-01\""
+    assert run_jq("now", "null", default_options()).exit_code == 5
+}

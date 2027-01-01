@@ -1,0 +1,360 @@
+namespace jq_blood
+
+struct LexerState {
+    src: str,
+    pos: u64,
+    line: u64,
+    col: u64,
+    interp_depth: Vec<i64>,
+    paren_depth: i64,
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_keyword(s: str) -> bool {
+    match s {
+        "if" | "then" | "elif" | "else" | "end" |
+        "and" | "or" | "as" | "try" | "catch" |
+        "reduce" | "foreach" | "def" | "label" | "break" |
+        "true" | "false" | "null" | "empty" |
+        "import" | "include" | "module" => true,
+        _ => false,
+    }
+}
+
+fn is_two_char_op(s: str) -> bool {
+    match s {
+        "==" | "!=" | "<=" | ">=" | "//" | "|=" | "+=" | "-=" | "*=" | "/=" | "%=" => true,
+        _ => false,
+    }
+}
+
+fn lex_peek(st: LexerState, off: u64) -> u8 {
+    let idx = st.pos + off
+    if idx < st.src.len() {
+        st.src.byte(idx)
+    } else {
+        0
+    }
+}
+
+fn lex_advance(mut st: LexerState) -> u8 {
+    let b = st.src.byte(st.pos)
+    st.pos += 1
+    if b == '\n' {
+        st.line += 1
+        st.col = 1
+    } else {
+        st.col += 1
+    }
+    b
+}
+
+fn lex_skip_ws(mut st: LexerState) {
+    while st.pos < st.src.len() {
+        let b = lex_peek(st, 0)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            lex_advance(mut st)
+        } else if b == '#' {
+            while st.pos < st.src.len() && lex_peek(st, 0) != '\n' {
+                lex_advance(mut st)
+            }
+        } else {
+            return
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+fn parse_hex4(st: LexerState, at: u64) -> Option<u32> {
+    if at + 4 > st.src.len() {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let .Some(d) = hex_val(st.src.byte(at + i)) else { return .None }
+        acc = (acc * 16) + d
+    }
+    .Some(acc)
+}
+
+fn lex_read_string_part(mut st: LexerState, cont: bool) -> Token fails { JqErr } {
+    let start_line = st.line
+    let start_col = st.col
+    let start_pos = st.pos
+    let out = ""
+
+    while st.pos < st.src.len() {
+        let b = lex_advance(mut st)
+        if b == '"' {
+            let k: TokenKind = if cont { .StrEnd } else { .Str }
+            return Token { kind: k, value: out, line: start_line, col: start_col, start: start_pos, end: st.pos }
+        }
+        if b == '\\' {
+            if st.pos >= st.src.len() {
+                fail err_syntax("Unterminated string escape", st.line, st.col)
+            }
+            let esc = lex_advance(mut st)
+            match esc {
+                '(' => {
+                    st.interp_depth.push(st.paren_depth)
+                    let k: TokenKind = if cont { .StrMid } else { .StrStart }
+                    return Token { kind: k, value: out, line: start_line, col: start_col, start: start_pos, end: st.pos }
+                },
+                '"' => out.push("\""),
+                '\\' => out.push("\\"),
+                '/' => out.push("/"),
+                'b' => std.text.push_byte(mut out, 8),
+                'f' => std.text.push_byte(mut out, 12),
+                'n' => out.push("\n"),
+                'r' => out.push("\r"),
+                't' => out.push("\t"),
+                'u' => {
+                    let .Some(code) = parse_hex4(st, st.pos) else {
+                        fail err_syntax("Invalid unicode escape", st.line, st.col)
+                    }
+                    for _ in 0..4 {
+                        lex_advance(mut st)
+                    }
+                    if code >= 55296 && code <= 56319 && lex_peek(st, 0) == '\\' && lex_peek(st, 1) == 'u' {
+                        let low_opt = parse_hex4(st, st.pos + 2)
+                        if low_opt is .Some(low) {
+                            if low >= 56320 && low <= 57343 {
+                                for _ in 0..6 {
+                                    lex_advance(mut st)
+                                }
+                                let cp = 65536 + ((code - 55296) * 1024) + (low - 56320)
+                                std.text.push_scalar(mut out, cp)
+                            } else {
+                                std.text.push_scalar(mut out, code)
+                            }
+                        } else {
+                            std.text.push_scalar(mut out, code)
+                        }
+                    } else {
+                        std.text.push_scalar(mut out, code)
+                    }
+                },
+                _ => fail err_syntax("Invalid escape sequence", st.line, st.col),
+            }
+        } else {
+            if b < 128 {
+                std.text.push_byte(mut out, b)
+            } else {
+                // Multi-byte UTF-8 sequence starting at st.pos - 1
+                let dec = std.text.decode_char_bounded(st.src, st.pos - 1, st.src.len())
+                std.text.push_scalar(mut out, dec.c)
+                if dec.len > 1 {
+                    let extra = dec.len - 1
+                    for _ in 0..extra {
+                        if st.pos < st.src.len() {
+                            lex_advance(mut st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail err_syntax("Unterminated string literal", start_line, start_col)
+}
+
+fn lex_read_number(mut st: LexerState) -> Token fails { JqErr } {
+    let start_line = st.line
+    let start_col = st.col
+    let start_pos = st.pos
+    if lex_peek(st, 0) == '.' {
+        lex_advance(mut st)
+    } else {
+        while st.pos < st.src.len() && is_digit(lex_peek(st, 0)) {
+            lex_advance(mut st)
+        }
+        if lex_peek(st, 0) == '.' && is_digit(lex_peek(st, 1)) {
+            lex_advance(mut st)
+        }
+    }
+    while st.pos < st.src.len() && is_digit(lex_peek(st, 0)) {
+        lex_advance(mut st)
+    }
+    let e = lex_peek(st, 0)
+    if e == 'e' || e == 'E' {
+        lex_advance(mut st)
+        let s = lex_peek(st, 0)
+        if s == '+' || s == '-' {
+            lex_advance(mut st)
+        }
+        if !is_digit(lex_peek(st, 0)) {
+            fail err_syntax("Invalid numeric literal", start_line, start_col)
+        }
+        while st.pos < st.src.len() && is_digit(lex_peek(st, 0)) {
+            lex_advance(mut st)
+        }
+    }
+    let raw = st.src[start_pos..st.pos].clone()
+    Token { kind: .Number, value: raw, line: start_line, col: start_col, start: start_pos, end: st.pos }
+}
+
+fn lex_next(mut st: LexerState) -> Token fails { JqErr } {
+    lex_skip_ws(mut st)
+    if st.pos >= st.src.len() {
+        return Token { kind: .Eof, value: "", line: st.line, col: st.col, start: st.pos, end: st.pos }
+    }
+    let line = st.line
+    let col = st.col
+    let start = st.pos
+    let b = lex_peek(st, 0)
+
+    if b == ')' {
+        if st.interp_depth.len() > 0 {
+            let last_d = st.interp_depth[st.interp_depth.len() - 1]
+            if last_d == st.paren_depth {
+                lex_advance(mut st)
+                st.interp_depth.pop() catch { NotFound {} => 0 }
+                let tok = lex_read_string_part(mut st, true)?
+                tok.start = start
+                return tok
+            }
+        }
+        lex_advance(mut st)
+        st.paren_depth -= 1
+        return Token { kind: .RParen, value: ")", line: line, col: col, start: start, end: st.pos }
+    }
+
+    if b == '(' {
+        lex_advance(mut st)
+        st.paren_depth += 1
+        return Token { kind: .LParen, value: "(", line: line, col: col, start: start, end: st.pos }
+    }
+
+    if b == '"' {
+        lex_advance(mut st)
+        let tok = lex_read_string_part(mut st, false)?
+        tok.start = start
+        return tok
+    }
+
+    if b == '.' {
+        if lex_peek(st, 1) == '.' {
+            lex_advance(mut st)
+            lex_advance(mut st)
+            return Token { kind: .DotDot, value: "..", line: line, col: col, start: start, end: st.pos }
+        }
+        if is_digit(lex_peek(st, 1)) {
+            return lex_read_number(mut st)?
+        }
+        lex_advance(mut st)
+        return Token { kind: .Dot, value: ".", line: line, col: col, start: start, end: st.pos }
+    }
+
+    if is_digit(b) {
+        return lex_read_number(mut st)?
+    }
+
+    if b == '$' {
+        lex_advance(mut st)
+        let nstart = st.pos
+        while st.pos < st.src.len() && is_ident_part(lex_peek(st, 0)) {
+            lex_advance(mut st)
+        }
+        if st.pos == nstart {
+            fail err_syntax("Expected variable name after $", line, col)
+        }
+        return Token { kind: .Var, value: st.src[nstart..st.pos].clone(), line: line, col: col, start: start, end: st.pos }
+    }
+
+    if b == '@' {
+        lex_advance(mut st)
+        let nstart = st.pos
+        while st.pos < st.src.len() && is_ident_part(lex_peek(st, 0)) {
+            lex_advance(mut st)
+        }
+        if st.pos == nstart {
+            fail err_syntax("Expected format name after @", line, col)
+        }
+        return Token { kind: .Format, value: st.src[nstart..st.pos].clone(), line: line, col: col, start: start, end: st.pos }
+    }
+
+    if is_ident_start(b) {
+        while st.pos < st.src.len() && is_ident_part(lex_peek(st, 0)) {
+            lex_advance(mut st)
+        }
+        let id = st.src[start..st.pos].clone()
+        let k: TokenKind = if is_keyword(id) { .Keyword } else { .Ident }
+        return Token { kind: k, value: id, line: line, col: col, start: start, end: st.pos }
+    }
+
+    if st.pos + 3 <= st.src.len() && st.src[st.pos..st.pos + 3] == "//=" {
+        lex_advance(mut st)
+        lex_advance(mut st)
+        lex_advance(mut st)
+        return Token { kind: .Op, value: "//=", line: line, col: col, start: start, end: st.pos }
+    }
+
+    if st.pos + 2 <= st.src.len() {
+        let two = st.src[st.pos..st.pos + 2]
+        if is_two_char_op(two) {
+            let owned = two.clone()
+            lex_advance(mut st)
+            lex_advance(mut st)
+            return Token { kind: .Op, value: owned, line: line, col: col, start: start, end: st.pos }
+        }
+    }
+
+    lex_advance(mut st)
+    let single = st.src[start..st.pos].clone()
+    match b {
+        '|' => Token { kind: .Pipe, value: single, line: line, col: col, start: start, end: st.pos },
+        ',' => Token { kind: .Comma, value: single, line: line, col: col, start: start, end: st.pos },
+        ':' => Token { kind: .Colon, value: single, line: line, col: col, start: start, end: st.pos },
+        ';' => Token { kind: .Semicolon, value: single, line: line, col: col, start: start, end: st.pos },
+        '?' => Token { kind: .Question, value: single, line: line, col: col, start: start, end: st.pos },
+        '[' => Token { kind: .LBracket, value: single, line: line, col: col, start: start, end: st.pos },
+        ']' => Token { kind: .RBracket, value: single, line: line, col: col, start: start, end: st.pos },
+        '{' => Token { kind: .LBrace, value: single, line: line, col: col, start: start, end: st.pos },
+        '}' => Token { kind: .RBrace, value: single, line: line, col: col, start: start, end: st.pos },
+        '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' =>
+            Token { kind: .Op, value: single, line: line, col: col, start: start, end: st.pos },
+        _ => fail err_syntax("Unexpected character '$single'", line, col),
+    }
+}
+
+pub fn tokenize(src: str) -> Vec<Token> fails { JqErr } {
+    let st = LexerState {
+        src: src.clone(),
+        pos: 0,
+        line: 1,
+        col: 1,
+        interp_depth: Vec.new(),
+        paren_depth: 0,
+    }
+    let tokens: Vec<Token> = Vec.new()
+    loop () {
+        let tok = lex_next(mut st)?
+        let done = tok.kind == .Eof
+        tokens.push(move tok)
+        if done {
+            break
+        }
+    }
+    tokens
+}

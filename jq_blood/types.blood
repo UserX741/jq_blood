@@ -1,0 +1,293 @@
+namespace jq_blood
+
+
+pub enum Value {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Value>),
+    Obj(Map<str, Value>),
+}
+
+@derive(std.Eq)
+pub enum PathSeg {
+    Key(str),
+    Idx(i64),
+}
+
+pub enum JqErrKind {
+    Runtime,
+    Syntax,
+    Parse,
+    Halt,
+    Break,
+}
+
+pub struct JqErr {
+    pub kind: JqErrKind,
+    pub msg: str,
+    pub val: Value,
+    pub exit_code: u8,
+    pub line: u64,
+    pub col: u64,
+    pub label: str,
+}
+
+pub fn err_runtime(msg: str) -> JqErr {
+    JqErr {
+        kind: .Runtime,
+        msg: msg.clone(),
+        val: .Str(msg.clone()),
+        exit_code: 5,
+        line: 0,
+        col: 0,
+        label: "",
+    }
+}
+
+pub fn err_runtime_val(move v: Value) -> JqErr {
+    let m = val_to_err_str(v)
+    JqErr {
+        kind: .Runtime,
+        msg: m,
+        val: v,
+        exit_code: 5,
+        line: 0,
+        col: 0,
+        label: "",
+    }
+}
+
+pub fn err_syntax(msg: str, line: u64, col: u64) -> JqErr {
+    JqErr {
+        kind: .Syntax,
+        msg: "jq: error: $msg (line $line, col $col)",
+        val: .Null,
+        exit_code: 3,
+        line: line,
+        col: col,
+        label: "",
+    }
+}
+
+pub fn err_parse(msg: str) -> JqErr {
+    JqErr {
+        kind: .Parse,
+        msg: "jq: parse error: $msg",
+        val: .Null,
+        exit_code: 4,
+        line: 0,
+        col: 0,
+        label: "",
+    }
+}
+
+pub fn err_halt(msg: str, code: u8) -> JqErr {
+    JqErr {
+        kind: .Halt,
+        msg: msg.clone(),
+        val: .Null,
+        exit_code: code,
+        line: 0,
+        col: 0,
+        label: "",
+    }
+}
+
+pub fn err_break(label: str) -> JqErr {
+    JqErr {
+        kind: .Break,
+        msg: "break $$$label",
+        val: .Null,
+        exit_code: 5,
+        line: 0,
+        col: 0,
+        label: label.clone(),
+    }
+}
+
+pub fn val_to_err_str(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        other => json_dump_compact(other, false),
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum TokenKind {
+    Ident,
+    Keyword,
+    Number,
+    Str,
+    StrStart,
+    StrMid,
+    StrEnd,
+    Var,
+    Format,
+    Dot,
+    DotDot,
+    Pipe,
+    Comma,
+    Colon,
+    Semicolon,
+    Question,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Op,
+    Eof,
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub value: str,
+    pub line: u64,
+    pub col: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum BinaryOp {
+    Alt,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+@derive(Copy, std.Eq)
+pub enum AssignOp {
+    Set,
+    Update,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+    AltAssign,
+}
+
+pub enum StringPart {
+    Text(str),
+    Expr(u64),
+}
+
+pub struct ObjPatEntry {
+    pub key: str,
+    pub pat_idx: u64,
+    pub key_var: Option<str>,
+}
+
+pub enum Pattern {
+    Var(str),
+    Arr(Vec<u64>),
+    Obj(Vec<ObjPatEntry>),
+}
+
+pub enum ObjEntry {
+    Pair { key: u64, value: u64 },
+    Shorthand(str),
+}
+
+pub struct IfBranch {
+    pub cond: u64,
+    pub then_node: u64,
+}
+
+pub enum AstNode {
+    Identity,
+    RecurseDesc,
+    Lit(Value),
+    StringInterp(Vec<StringPart>),
+    Var(str),
+    Format { name: str, template: Option<u64> },
+    Empty,
+    Field { expr: u64, name: str, optional: bool },
+    Index { expr: u64, index: u64, optional: bool },
+    Slice { expr: u64, start: Option<u64>, end: Option<u64>, optional: bool },
+    Iterate { expr: u64, optional: bool },
+    Optional(u64),
+    Arr(Option<u64>),
+    Obj(Vec<ObjEntry>),
+    Pipe { left: u64, right: u64 },
+    Comma { left: u64, right: u64 },
+    Binary { op: BinaryOp, left: u64, right: u64 },
+    Neg(u64),
+    Assign { op: AssignOp, left: u64, right: u64 },
+    Call { name: str, args: Vec<u64> },
+    As { expr: u64, pat_idxs: Vec<u64>, body: u64 },
+    If { branches: Vec<IfBranch>, else_node: u64 },
+    Try { body: u64, catch_node: Option<u64> },
+    Reduce { expr: u64, pat_idx: u64, init: u64, update: u64 },
+    Foreach { expr: u64, pat_idx: u64, init: u64, update: u64, extract: Option<u64> },
+    Label { name: str, body: u64 },
+    Break(str),
+    Def { name: str, params: Vec<str>, body: u64, rest: u64 },
+}
+
+pub struct Program {
+    pub nodes: Vec<AstNode>,
+    pub patterns: Vec<Pattern>,
+    pub root: u64,
+}
+
+pub struct Options {
+    pub null_input: bool,
+    pub raw_input: bool,
+    pub slurp: bool,
+    pub compact: bool,
+    pub raw_output: bool,
+    pub join_output: bool,
+    pub sort_keys: bool,
+    pub ascii_output: bool,
+    pub exit_status: bool,
+    pub color_output: bool,
+    pub tab_indent: bool,
+    pub indent: u64,
+    pub stream: bool,
+    pub args: Map<str, str>,
+    pub arg_json: Map<str, Value>,
+}
+
+pub fn default_options() -> Options {
+    Options {
+        null_input: false,
+        raw_input: false,
+        slurp: false,
+        compact: false,
+        raw_output: false,
+        join_output: false,
+        sort_keys: false,
+        ascii_output: false,
+        exit_status: false,
+        color_output: false,
+        tab_indent: false,
+        indent: 2,
+        stream: false,
+        args: Map.new(),
+        arg_json: Map.new(),
+    }
+}
+
+pub struct RunResult {
+    pub outputs: Vec<Value>,
+    pub formatted: str,
+    pub stderr: Vec<str>,
+    pub error: Option<str>,
+    pub exit_code: u8,
+    pub truncated: bool,
+}
