@@ -5,6 +5,36 @@ struct ParsedCli {
     filter: str,
     files: Vec<str>,
     has_filter: bool,
+    help: bool,
+    version: bool,
+}
+
+fn jq_blood_help_text() -> str {
+    let s: str = ""
+    s.push("jq_blood - command-line JSON processor (Blood 0.0.30 port of src-web/jq)\n")
+    s.push("\nUsage: jq_blood [options] <filter> [file...]\n")
+    s.push("       jq_blood [options] -n <filter>\n")
+    s.push("\nOptions:\n")
+    s.push("  -n, --null-input          use null as input\n")
+    s.push("  -R, --raw-input           read raw input lines (or whole input with -s)\n")
+    s.push("  -s, --slurp               read all inputs into an array\n")
+    s.push("  -c, --compact-output      compactly outputs each result\n")
+    s.push("  -r, --raw-output          output strings without quoting\n")
+    s.push("  -j, --join-output         output without newline separation\n")
+    s.push("  -S, --sort-keys           output keys in sorted order\n")
+    s.push("  -a, --ascii-output        output with only ASCII characters\n")
+    s.push("  -e, --exit-status         set exit status based on last output\n")
+    s.push("  -C, --color-output        accepted (plain output; ignored)\n")
+    s.push("  -M, --monochrome-output   plain output\n")
+    s.push("      --tab                 use tabs for pretty indentation\n")
+    s.push("      --indent n            pretty indentation (0-7)\n")
+    s.push("      --arg name value      set $$name to the string value\n")
+    s.push("      --argjson name json   set $$name to the parsed JSON value\n")
+    s.push("      --stream              stream output as path/value events\n")
+    s.push("      --unlimited           lift safety caps for large streams\n")
+    s.push("  -h, --help                show this help and exit\n")
+    s.push("  -V, --version             show version and exit\n")
+    s
 }
 
 fn parse_u64_strict(s: str) -> Option<u64> {
@@ -28,6 +58,8 @@ fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
     let filter: str = ""
     let has_filter = false
     let files: Vec<str> = Vec.new()
+    let help = false
+    let version = false
     let after_dd = false
     let i: u64 = 0
 
@@ -76,6 +108,10 @@ fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
             opts.stream = true
         } else if a == "--unlimited" {
             opts.unlimited = true
+        } else if a == "--help" || a == "-h" {
+            help = true
+        } else if a == "--version" || a == "-V" {
+            version = true
         } else if a == "--indent" {
             if i + 1 >= args.len() {
                 fail err_syntax("--indent requires an integer argument", 0, 0)
@@ -125,6 +161,8 @@ fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
                     101 => opts.exit_status = true,
                     67 => opts.color_output = true,
                     77 => opts.color_output = false,
+                    104 => help = true,
+                    86 => version = true,
                     _ => fail err_syntax("Unknown option: $a", 0, 0),
                 }
             }
@@ -142,7 +180,105 @@ fn parse_cli(args: [str]) -> ParsedCli fails { JqErr } {
     if !has_filter {
         filter = "."
     }
-    ParsedCli { opts: opts, filter: filter, files: files, has_filter: has_filter }
+    ParsedCli { opts: opts, filter: filter, files: files, has_filter: has_filter, help: help, version: version }
+}
+
+/// Length of the longest prefix of `b` that does not end inside a multi-byte
+/// UTF-8 sequence (full length when the tail is complete or invalid).
+fn utf8_safe_prefix_len(b: std.bytes.Bytes) -> u64 {
+    let n = b.len()
+    if n == 0 {
+        return 0
+    }
+    let i = n
+    let cont: u64 = 0
+    while i > 0 && cont < 4 {
+        let by = b.byte(i - 1)
+        if by >= 128 && by < 192 {
+            cont += 1
+            i -= 1
+        } else {
+            break
+        }
+    }
+    if i == 0 {
+        return n
+    }
+    let lead = b.byte(i - 1)
+    if lead < 128 {
+        return n
+    }
+    let need: u64 = if lead >= 240 { 4 } else if lead >= 224 { 3 } else if lead >= 192 { 2 } else { 1 }
+    let have = n - (i - 1)
+    if have < need { i - 1 } else { n }
+}
+
+/// Emit the UTF-8-safe prefix of `buf` as one <=64 KB chunk; keeps any
+/// incomplete trailing sequence buffered for the next read. Returns the
+/// last emitted byte, or `last_byte` when nothing was emitted.
+fn drain_buf(mut buf: std.bytes.Bytes, mut chunks: Vec<str>, last_byte: i64) -> i64 fails { std.Malformed } {
+    let last = last_byte
+    let safe = utf8_safe_prefix_len(buf)
+    if safe > 0 {
+        let s = buf.to_str_range(0, safe)?
+        if s.len() > 0 {
+            last = s.byte(s.len() - 1).to_i64()
+        }
+        chunks.push(s)
+        if safe < buf.len() {
+            let rem = std.bytes.Bytes.new()
+            rem.push_bytes(buf.view_of()[safe..buf.len()])
+            buf.clear()
+            buf.push_bytes(rem.view_of())
+        } else {
+            buf.clear()
+        }
+    }
+    last
+}
+
+fn load_file_chunks(path: str, mut chunks: Vec<str>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let last: i64 = -1
+    let offset: u64 = 0
+    loop {
+        let n = std.sys.Fs.read_at(fd, offset, 65536, mut buf)?
+        if n == 0 {
+            break
+        }
+        offset += n
+        last = drain_buf(mut buf, mut chunks, last)?
+    }
+    if buf.len() > 0 {
+        let s = buf.to_str()?
+        if s.len() > 0 {
+            last = s.byte(s.len() - 1).to_i64()
+            chunks.push(s)
+        }
+    }
+    last
+}
+
+fn load_stdin_chunks(mut chunks: Vec<str>) -> i64 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let last: i64 = -1
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut buf, 65536)?
+        if n == 0 {
+            break
+        }
+        last = drain_buf(mut buf, mut chunks, last)?
+    }
+    if buf.len() > 0 {
+        let s = buf.to_str()?
+        if s.len() > 0 {
+            last = s.byte(s.len() - 1).to_i64()
+            chunks.push(s)
+        }
+    }
+    last
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
@@ -155,26 +291,48 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             }
         }
 
-        let raw_input: str = ""
+        if cli.help {
+            std.sys.Stdio.write_out(jq_blood_help_text())?
+            return 0
+        }
+        if cli.version {
+            std.sys.Stdio.write_out("jq_blood 0.1.0\n")?
+            return 0
+        }
+
+        cli.opts.has_now = true
+        cli.opts.now_secs = std.time.wall_ns().to_f64() / 1000000000.0
+
+        // Chunked input: 64 KB reads into Vec<str> chunks (never one
+        // whole-file `str`). Files are joined with a "\n" separator chunk
+        // unless the previous file ended with "\n" or this is `-R -s`.
+        let chunks: Vec<str> = Vec.new()
         if !cli.opts.null_input {
             if cli.files.len() == 0 {
-                raw_input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+                load_stdin_chunks(mut chunks)?
             } else {
+                let have_any = false
+                let last_byte: i64 = -1
+                let no_sep = cli.opts.raw_input && cli.opts.slurp
                 for i in 0..cli.files.len() {
                     let f = cli.files[i]
-                    let chunk = if f == "-" {
-                        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+                    if i > 0 && have_any && last_byte != 10 && !no_sep {
+                        chunks.push("\n")
+                        last_byte = 10
+                    }
+                    let lb = if f == "-" {
+                        load_stdin_chunks(mut chunks)?
                     } else {
-                        std.sys.Fs.read_text(f)?
+                        load_file_chunks(f, mut chunks)?
                     }
-                    if raw_input.len() > 0 && raw_input.byte(raw_input.len() - 1) != 10 && !(cli.opts.raw_input && cli.opts.slurp) {
-                        raw_input.push("\n")
+                    if lb >= 0 {
+                        have_any = true
+                        last_byte = lb
                     }
-                    raw_input.push(chunk)
                 }
             }
         }
 
-        run_jq_cli_stream(cli.filter, raw_input, cli.opts)?
+        run_jq_cli_stream_chunks(cli.filter, move chunks, cli.opts)?
     }
 }

@@ -314,3 +314,117 @@ test "map select fast path edge cases and large unlimited stream" {
     assert r_big.outputs.len() == 10000
 }
 
+fn cw_read_all(chunks: Vec<str>) -> str {
+    let opts = default_options()
+    opts.compact = true
+    let w = ChunkWindow { window: "", chunks: chunks.clone(), ci: 0 }
+    let r = jr_new()
+    let out: str = ""
+    loop {
+        let c = cw_peek(mut w, mut r)
+        if c < 0 {
+            break
+        }
+        let v = cw_read_value(mut w, mut r, 0) catch {
+            JqErr { .. } => .Null
+        }
+        if out.len() > 0 {
+            out.push("\n")
+        }
+        out.push(format_jq_value(v, opts))
+    }
+    out
+}
+
+test "chunk window reads values split across chunk boundaries" {
+    let c1: Vec<str> = Vec.new()
+    c1.push("12")
+    c1.push("34 \"ab")
+    c1.push("cd\" tr")
+    c1.push("ue")
+    assert cw_read_all(c1) == "1234\n\"abcd\"\ntrue"
+
+    let c2: Vec<str> = Vec.new()
+    c2.push("[1,")
+    c2.push("2,")
+    c2.push("3]")
+    assert cw_read_all(c2) == "[1,2,3]"
+
+    // Escape sequence split across chunks.
+    let c3: Vec<str> = Vec.new()
+    c3.push("\"a\\u00")
+    c3.push("e9b\"")
+    assert cw_read_all(c3) == "\"aéb\""
+}
+
+/// Test-local copy of the 64 KB splitter contract (CLI loaders chunk at the
+/// same boundaries from files/stdin; see `main.blood`).
+fn chunk_input_str(input: str) -> Vec<str> {
+    let chunks: Vec<str> = Vec.new()
+    let n = input.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = if pos + 65536 < n { pos + 65536 } else { n }
+        let e = end
+        while e > pos && e < n {
+            let b = input.byte(e)
+            if b >= 128 && b < 192 {
+                e -= 1
+            } else {
+                break
+            }
+        }
+        let e = if e == pos { end } else { e }
+        chunks.push(input[pos..e].clone())
+        pos = e
+    }
+    chunks
+}
+
+test "chunk_input_str splits at 64KB without splitting utf8" {
+    let big: str = ""
+    for _ in 0..65535 {
+        big.push("a")
+    }
+    big.push("é")
+    big.push("bc")
+    let chunks = chunk_input_str(big)
+    assert chunks.len() >= 2
+    let joined: str = ""
+    for i in 0..chunks.len() {
+        assert chunks[i].len() <= 65536
+        joined.push(chunks[i].clone())
+    }
+    assert joined == big
+}
+
+test "utf8 safe prefix keeps incomplete trailing sequences buffered" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(97)
+    b.push_byte(195)
+    assert utf8_safe_prefix_len(b) == 1
+    b.push_byte(169)
+    assert utf8_safe_prefix_len(b) == 3
+}
+
+test "help and version flags parse" {
+    let h = parse_cli(["--help"])?
+    assert h.help
+    assert !h.version
+    let v = parse_cli(["--version"])?
+    assert v.version
+    let hv = parse_cli(["-Vn"])?
+    assert hv.version
+    assert hv.opts.null_input
+}
+
+test "now uses injected wall clock when present" {
+    let o_now = default_options()
+    o_now.compact = true
+    o_now.has_now = true
+    o_now.now_secs = 1704067200.0
+    let r_now = run_jq("now", "null", o_now)
+    assert r_now.error is .None
+    assert r_now.formatted == "1704067200"
+}
+

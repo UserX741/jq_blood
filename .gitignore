@@ -1,60 +1,30 @@
-*.o
-*.a
-*.lo
-*.la
-*.lai
-*.so
-*.so.*
-*.gcda
-*.gcno
-*.gcov
-*~
-.*.sw[a-p]
-tags
-
-jq
-!tests/modules/lib/jq/
-jq.1
-
-# Generated source
-src/builtin.inc
-src/config_opts.inc
-*.pc
-
-# Autotools junk
-.libs
-.deps
-.dirstamp
-libtool
+# Temporary / scratch files (never commit local temp state)
+tmp/
+.tmp/
 *.log
-stamp-h1
-config.log
-config.status
-autom4te.cache
-confdefs.h
-conftest*
-INSTALL
-Makefile
-jq-*.tar.gz
-jq-*.zip
-configure
-aclocal.m4
-Makefile.in
-version.h
-.remake-version-h
-config.cache
-*.rpm
-m4/libtool.m4
-m4/ltoptions.m4
-m4/ltsugar.m4
-m4/ltversion.m4
-m4/lt~obsolete.m4
-tests/*.trs
+*.err
+*.out.tmp
 
-# Docs output
-docs/output
+# Secrets / local environment (never commit)
+.env
+.env.*
+!.env.example
 
-cscope.in.out
-cscope.out
-cscope.po.out
-jq.dSYM
+# Blood native build output: jq_blood/target/jq_blood is built by CI
+# (.github/workflows/blood-build.yml) and released separately, not tracked.
+jq_blood/target/
+target/
+
+# JS / web build caches
+node_modules/
+dist/
+.vite/
+
+# Agent/tool caches created inside the workspace
+.trail/
+graft/
+.claude/
+
+# OS / editor noise
+.DS_Store
+*.swp

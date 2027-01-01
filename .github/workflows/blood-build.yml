@@ -28,6 +28,8 @@ jobs:
           ls -la jq_blood/target/jq_blood
           SZ=$(stat -c '%s' jq_blood/target/jq_blood)
           echo "jq_blood binary size: ${SZ} bytes ($((SZ / 1024)) KB)"
+          JQ_SZ=$(stat -c '%s' /usr/local/bin/jq)
+          echo "jq-1.7.1 binary size: ${JQ_SZ} bytes ($((JQ_SZ / 1024)) KB)"
           test -x jq_blood/target/jq_blood
       - name: Benchmark jq_blood vs jq-1.7.1 (5–6 MB JSON)
         run: |
@@ -49,11 +51,19 @@ jobs:
             jq_ec=$?
             /usr/bin/time -v ./jq_blood/target/jq_blood --unlimited -c "$filt" /tmp/jq_bench.json > "/tmp/bl_${name}.out" 2> "/tmp/bl_${name}.time"
             bl_ec=$?
-            echo "jq-1.7.1 exit=${jq_ec} sha256=$(sha256sum /tmp/jq_${name}.out | awk '{print $1}')"
+            jq_sha=$(sha256sum /tmp/jq_${name}.out | awk '{print $1}')
+            bl_sha=$(sha256sum /tmp/bl_${name}.out | awk '{print $1}')
+            echo "jq-1.7.1 exit=${jq_ec} sha256=${jq_sha}"
             grep -E 'Elapsed|Maximum resident' "/tmp/jq_${name}.time" || true
-            echo "jq_blood exit=${bl_ec} sha256=$(sha256sum /tmp/bl_${name}.out | awk '{print $1}')"
+            echo "jq_blood exit=${bl_ec} sha256=${bl_sha}"
             grep -E 'Elapsed|Maximum resident' "/tmp/bl_${name}.time" || true
+            test "${jq_ec}" -eq 0
+            test "${bl_ec}" -eq 0
+            test "${jq_sha}" = "${bl_sha}"
           done
+          echo "chunked stdin must match chunked file output"
+          ./jq_blood/target/jq_blood --unlimited -c 'map(select(.active and .score > 50))' < /tmp/jq_bench.json > /tmp/bl_stdin.out
+          cmp /tmp/bl_filter.out /tmp/bl_stdin.out
       - name: Verify multi-file separation and truncation exit code
         run: |
           printf '1' > /tmp/a.json
@@ -66,3 +76,30 @@ jobs:
           set -e
           echo "truncation_exit=${TR_EC} stderr=$(cat /tmp/trunc.err)"
           test "$TR_EC" -ne 0
+          test "$TR_EC" -eq 5
+          ./jq_blood/target/jq_blood --version
+          ./jq_blood/target/jq_blood --help | head -3
+          NOW=$(./jq_blood/target/jq_blood -n -c now)
+          echo "now=${NOW}"
+          test -n "$NOW"
+      - name: Regression - no partial array output on late errors
+        run: |
+          python3 - <<'PY'
+          import json
+          rows = [{"id": i, "active": True, "score": 99} for i in range(3000)] + [5]
+          with open("/tmp/leak.json", "w") as f:
+              json.dump(rows, f, separators=(",", ":"))
+          with open("/tmp/truncarr.json", "w") as f:
+              f.write(json.dumps(rows[:-1], separators=(",", ":"))[:-1])
+          PY
+          set +e
+          ./jq_blood/target/jq_blood --unlimited -c 'map(select(.active and .score > 50))' /tmp/leak.json > /tmp/leak.out 2> /tmp/leak.err
+          LEAK_EC=$?
+          ./jq_blood/target/jq_blood --unlimited -c '.' /tmp/truncarr.json > /tmp/truncarr.out 2> /tmp/truncarr.err
+          TRUNC_EC=$?
+          set -e
+          echo "leak_exit=${LEAK_EC} leak_bytes=$(wc -c < /tmp/leak.out) stderr=$(cat /tmp/leak.err)"
+          echo "truncarr_exit=${TRUNC_EC} truncarr_bytes=$(wc -c < /tmp/truncarr.out) stderr=$(cat /tmp/truncarr.err)"
+          test "$LEAK_EC" -eq 5
+          test ! -s /tmp/leak.out
+          test ! -s /tmp/truncarr.out

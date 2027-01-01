@@ -539,14 +539,16 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
     let ak = opts.args.keys_view()
     for i in 0..ak.len() {
         let k = ak[i]
-        let v = opts.args.get(k) catch { NotFound {} => "" }
-        vars.insert(k.clone(), .Str(v.clone()))
+        if opts.args.get_view_str(k) is .Some(v) {
+            vars.insert(k.clone(), .Str(v.to_owned()))
+        }
     }
     let ajk = opts.arg_json.keys_view()
     for i in 0..ajk.len() {
         let k = ajk[i]
-        let v = opts.arg_json.get(k) catch { NotFound {} => .Null }
-        vars.insert(k.clone(), value_clone(v))
+        if opts.arg_json.get_view_str(k) is .Some(v) {
+            vars.insert(k.clone(), value_clone(v))
+        }
     }
 
     let all_outputs: Vec<Value> = Vec.new()
@@ -557,7 +559,7 @@ pub fn run_jq(filter: str, raw_input: str, opts: Options) -> RunResult {
 
     for i in 0..inputs.len() {
         let ok = true
-        let (res, errs, trunc) = eval_filter_with_caps(prog, inputs[i], vars, opts.unlimited) catch {
+        let (res, errs, trunc) = eval_filter_with_caps_now(prog, inputs[i], vars, opts.unlimited, opts.now_secs, opts.has_now) catch {
             e => {
                 if e.kind is .Halt {
                     if e.msg.len() > 0 {
@@ -675,12 +677,95 @@ fn build_initial_vars(opts: Options) -> Map<str, Value> {
     vars
 }
 
+/// Windowed chunk source: `window` holds only unconsumed input (one 64 KB
+/// chunk plus whatever a single in-progress JSON value needs), `chunks[ci..]`
+/// are not yet loaded. Consumed chunks/slots are released as the window grows
+/// and compacts, so peak input memory is O(window + largest single value),
+/// not O(whole input) for the streaming paths.
+struct ChunkWindow {
+    window: str,
+    chunks: Vec<str>,
+    ci: u64,
+}
+
+fn cw_fill(mut w: ChunkWindow) -> bool {
+    if w.ci >= w.chunks.len() {
+        return false
+    }
+    let c = w.chunks[w.ci].clone()
+    w.chunks[w.ci] = ""
+    w.ci += 1
+    if c.len() == 0 {
+        return cw_fill(mut w)
+    }
+    w.window.push(c)
+    true
+}
+
+fn cw_skip_ws(mut w: ChunkWindow, mut r: JsonReader) {
+    jr_skip_ws(w.window, mut r)
+    while r.pos >= w.window.len() && cw_fill(mut w) {
+        jr_skip_ws(w.window, mut r)
+    }
+}
+
+/// Next non-whitespace byte (filling chunks as needed), or -1 at end of input.
+fn cw_peek(mut w: ChunkWindow, mut r: JsonReader) -> i64 {
+    cw_skip_ws(mut w, mut r)
+    if r.pos >= w.window.len() {
+        -1
+    } else {
+        w.window.byte(r.pos).to_i64()
+    }
+}
+
+/// Read one JSON value, refilling the window and retrying from the value
+/// start whenever the window ends mid-value (split strings/numbers/literals/
+/// escapes) or exactly at a number/literal boundary with more input pending.
+fn cw_read_value(mut w: ChunkWindow, mut r: JsonReader, depth: u64) -> Value fails { JqErr } {
+    loop {
+        let start = r.pos
+        let v = jr_read_value(w.window, mut r, depth) catch {
+            e => {
+                if cw_fill(mut w) {
+                    r.pos = start
+                    continue
+                }
+                fail e
+            }
+        }
+        if r.pos >= w.window.len() && w.ci < w.chunks.len() {
+            r.pos = start
+            cw_fill(mut w)
+            continue
+        }
+        return v
+    }
+}
+
+fn cw_compact(mut w: ChunkWindow, mut r: JsonReader) {
+    if r.pos >= 65536 {
+        w.window = w.window[r.pos..].clone()
+        r.pos = 0
+    }
+}
+
+/// Materialize the not-yet-consumed input (used only by DOM-fallback paths).
+fn cw_materialize(mut w: ChunkWindow, r: JsonReader) -> str {
+    let out: str = if r.pos <= w.window.len() { w.window[r.pos..].clone() } else { "" }
+    while w.ci < w.chunks.len() {
+        out.push(w.chunks[w.ci].clone())
+        w.ci += 1
+    }
+    out
+}
+
 /// Streaming CLI entry point: avoids duplicating the full DOM in memory and
 /// flushes formatted output to stdout in ~64 KB chunks while preserving exact
 /// jq semantics, safety caps, and exit codes.
-pub fn run_jq_cli_stream(
+pub fn run_jq_cli_stream_chunks(
     filter: str,
-    raw_input: str,
+    move chunks: Vec<str>,
     opts: Options,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if is_blank(filter) {
@@ -692,6 +777,9 @@ pub fn run_jq_cli_stream(
             return 3
         }
     }
+
+    let w = ChunkWindow { window: "", chunks: chunks, ci: 0 }
+    cw_fill(mut w)
 
     // Fast streaming path for JSON streams without -n/-R/-s/--stream
     if !opts.null_input && !opts.raw_input && !opts.slurp && !opts.stream {
@@ -720,9 +808,12 @@ pub fn run_jq_cli_stream(
             }
         }
 
-        if opts.compact && (is_id || is_pipe_iter || is_map_select) {
+        // Non-compact `.[] | <rhs>` also streams safely: each output is a
+        // complete formatted value before any flush. Identity and
+        // `map(select(...))` stay compact/fast-path only (pretty array
+        // formatting and whole-array atomicity go through the DOM fallback).
+        if (opts.compact && (is_id || is_pipe_iter || is_map_select)) || (!opts.compact && is_pipe_iter) {
             let r = jr_new()
-            let n = raw_input.len()
             let sep = if opts.join_output { "" } else { "\n" }
             let buf: str = ""
             let vars = build_initial_vars(opts)
@@ -737,13 +828,14 @@ pub fn run_jq_cli_stream(
             let exit_code: u8 = 0
 
             loop {
-                jr_skip_ws(raw_input, mut r)
-                if r.pos >= n {
+                cw_compact(mut w, mut r)
+                let top_c = cw_peek(mut w, mut r)
+                if top_c < 0 {
                     break
                 }
-                if raw_input.byte(r.pos) == 91 {
+                if top_c == 91 {
                     r.pos += 1
-                    jr_skip_ws(raw_input, mut r)
+                    cw_skip_ws(mut w, mut r)
                     let elem_count: u64 = 0
                     if is_id {
                         if emitted_top >= max_out {
@@ -752,11 +844,11 @@ pub fn run_jq_cli_stream(
                         }
                         if emitted_top > 0 { buf.push(sep) }
                         buf.push("[")
-                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                        if cw_peek(mut w, mut r) == 93 {
                             r.pos += 1
                         } else {
                             loop {
-                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                let el = cw_read_value(mut w, mut r, 1) catch {
                                     e => {
                                         err_msg = .Some(e.msg)
                                         exit_code = 4
@@ -766,14 +858,14 @@ pub fn run_jq_cli_stream(
                                 if elem_count > 0 { buf.push(",") }
                                 push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
                                 elem_count += 1
-                                if buf.len() >= 65536 { flush_buf(mut buf)? }
-                                jr_skip_ws(raw_input, mut r)
-                                if r.pos >= n {
+                                // No mid-array flush: a parse error must not leak a partial `[...`
+                                cw_compact(mut w, mut r)
+                                let nc = cw_peek(mut w, mut r)
+                                if nc < 0 {
                                     err_msg = .Some("jq: parse error: Unfinished array")
                                     exit_code = 4
                                     break
                                 }
-                                let nc = raw_input.byte(r.pos)
                                 if nc == 44 {
                                     r.pos += 1
                                 } else if nc == 93 {
@@ -793,15 +885,17 @@ pub fn run_jq_cli_stream(
                         if buf.len() >= 65536 { flush_buf(mut buf)? }
                     } else if is_pipe_iter {
                         let ctx = make_eval_ctx()
+                        ctx.now_secs = opts.now_secs
+                        ctx.has_now = opts.has_now
                         ctx.max_steps = max_steps
                         ctx.max_outputs = max_out
                         ctx.max_depth = max_depth
                         let tmp_out: Vec<Value> = Vec.new()
-                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                        if cw_peek(mut w, mut r) == 93 {
                             r.pos += 1
                         } else {
                             loop {
-                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                let el = cw_read_value(mut w, mut r, 1) catch {
                                     e => {
                                         err_msg = .Some(e.msg)
                                         exit_code = 4
@@ -832,7 +926,7 @@ pub fn run_jq_cli_stream(
                                         break
                                     }
                                     if emitted_top > 0 { buf.push(sep) }
-                                    push_formatted_value(mut buf, tmp_out[oi], opts, "")
+                                    push_formatted_value(mut buf, tmp_out[oi], opts, build_indent_str(opts))
                                     last_truthy = jq_truthy(tmp_out[oi])
                                     emitted_top += 1
                                     if buf.len() >= 65536 { flush_buf(mut buf)? }
@@ -841,13 +935,13 @@ pub fn run_jq_cli_stream(
                                     truncated = true
                                     break
                                 }
-                                jr_skip_ws(raw_input, mut r)
-                                if r.pos >= n {
+                                cw_compact(mut w, mut r)
+                                let nc = cw_peek(mut w, mut r)
+                                if nc < 0 {
                                     err_msg = .Some("jq: parse error: Unfinished array")
                                     exit_code = 4
                                     break
                                 }
-                                let nc = raw_input.byte(r.pos)
                                 if nc == 44 {
                                     r.pos += 1
                                 } else if nc == 93 {
@@ -868,17 +962,19 @@ pub fn run_jq_cli_stream(
                             break
                         }
                         let ctx = make_eval_ctx()
+                        ctx.now_secs = opts.now_secs
+                        ctx.has_now = opts.has_now
                         ctx.max_steps = max_steps
                         ctx.max_outputs = max_out
                         ctx.max_depth = max_depth
                         let emitted_el: u64 = 0
                         if emitted_top > 0 { buf.push(sep) }
                         buf.push("[")
-                        if r.pos < n && raw_input.byte(r.pos) == 93 {
+                        if cw_peek(mut w, mut r) == 93 {
                             r.pos += 1
                         } else {
                             loop {
-                                let el = jr_read_value(raw_input, mut r, 1) catch {
+                                let el = cw_read_value(mut w, mut r, 1) catch {
                                     e => {
                                         err_msg = .Some(e.msg)
                                         exit_code = 4
@@ -904,7 +1000,7 @@ pub fn run_jq_cli_stream(
                                         if emitted_el > 0 { buf.push(",") }
                                         push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
                                         emitted_el += 1
-                                        if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                        // No mid-array flush: a predicate error must not leak a partial `[...`
                                     }
                                 } else {
                                     let tmp_out: Vec<Value> = Vec.new()
@@ -930,7 +1026,7 @@ pub fn run_jq_cli_stream(
                                             if emitted_el > 0 { buf.push(",") }
                                             push_json_value(mut buf, el, "", 1, opts.sort_keys, opts.ascii_output)
                                             emitted_el += 1
-                                            if buf.len() >= 65536 { flush_buf(mut buf)? }
+                                            // No mid-array flush (see above)
                                         }
                                     }
                                     if ctx.truncated {
@@ -938,13 +1034,13 @@ pub fn run_jq_cli_stream(
                                         break
                                     }
                                 }
-                                jr_skip_ws(raw_input, mut r)
-                                if r.pos >= n {
+                                cw_compact(mut w, mut r)
+                                let nc = cw_peek(mut w, mut r)
+                                if nc < 0 {
                                     err_msg = .Some("jq: parse error: Unfinished array")
                                     exit_code = 4
                                     break
                                 }
-                                let nc = raw_input.byte(r.pos)
                                 if nc == 44 {
                                     r.pos += 1
                                 } else if nc == 93 {
@@ -965,7 +1061,7 @@ pub fn run_jq_cli_stream(
                     }
                 } else {
                     // Non-array top-level value: delegate cleanly via standard evaluator
-                    let v = jr_read_value(raw_input, mut r, 0) catch {
+                    let v = cw_read_value(mut w, mut r, 0) catch {
                         e => {
                             err_msg = .Some(e.msg)
                             exit_code = 4
@@ -973,7 +1069,7 @@ pub fn run_jq_cli_stream(
                         }
                     }
                     let eval_ok = true
-                    let (res, errs, trunc) = eval_filter_with_caps(prog, v, build_initial_vars(opts), opts.unlimited) catch {
+                    let (res, errs, trunc) = eval_filter_with_caps_now(prog, v, build_initial_vars(opts), opts.unlimited, opts.now_secs, opts.has_now) catch {
                         e => {
                             if e.kind is .Halt {
                                 if e.msg.len() > 0 { err_msg = .Some(e.msg.clone()) }
@@ -997,7 +1093,7 @@ pub fn run_jq_cli_stream(
                             break
                         }
                         if emitted_top > 0 { buf.push(sep) }
-                        push_formatted_value(mut buf, res[oi], opts, "")
+                        push_formatted_value(mut buf, res[oi], opts, build_indent_str(opts))
                         last_truthy = jq_truthy(res[oi])
                         emitted_top += 1
                         if buf.len() >= 65536 { flush_buf(mut buf)? }
@@ -1034,8 +1130,10 @@ pub fn run_jq_cli_stream(
         }
     }
 
-    // Fallback for -n/-R/-s/--stream/non-compact/general filters
-    let res = run_jq(filter, raw_input, opts)
+    // DOM fallback for -n/-R/-s/--stream/non-compact/general filters:
+    // materializes the (not yet consumed) input and builds the full DOM.
+    let raw_full = cw_materialize(mut w, jr_new())
+    let res = run_jq(filter, raw_full, opts)
     for i in 0..res.stderr.len() {
         std.sys.Stdio.eprintln(res.stderr[i])
     }

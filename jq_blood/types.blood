@@ -260,6 +260,8 @@ pub struct Options {
     pub indent: u64,
     pub stream: bool,
     pub unlimited: bool,
+    pub now_secs: f64,
+    pub has_now: bool,
     pub args: Map<str, str>,
     pub arg_json: Map<str, Value>,
 }
@@ -280,6 +282,8 @@ pub fn default_options() -> Options {
         indent: 2,
         stream: false,
         unlimited: false,
+        now_secs: 0.0,
+        has_now: false,
         args: Map.new(),
         arg_json: Map.new(),
     }

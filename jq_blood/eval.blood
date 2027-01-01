@@ -22,6 +22,8 @@ pub struct EvalCtx {
     pub max_depth: u64,
     pub max_outputs: u64,
     pub truncated: bool,
+    pub now_secs: f64,
+    pub has_now: bool,
 }
 
 pub fn make_eval_ctx() -> EvalCtx {
@@ -34,6 +36,8 @@ pub fn make_eval_ctx() -> EvalCtx {
         max_depth: 200,
         max_outputs: 5000,
         truncated: false,
+        now_secs: 0.0,
+        has_now: false,
     }
 }
 
@@ -495,13 +499,17 @@ fn value_to_path(v: Value) -> Vec<PathSeg> fails { JqErr } {
     out
 }
 
-pub fn eval_filter_with_caps(
+pub fn eval_filter_with_caps_now(
     prog: Program,
     input: Value,
     initial_vars: Map<str, Value>,
     unlimited: bool,
+    now_secs: f64,
+    has_now: bool,
 ) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
     let ctx = make_eval_ctx()
+    ctx.now_secs = now_secs
+    ctx.has_now = has_now
     if unlimited {
         ctx.max_steps = 1000000000000
         ctx.max_outputs = 1000000000000
@@ -511,6 +519,15 @@ pub fn eval_filter_with_caps(
     let out: Vec<Value> = Vec.new()
     eval_node(prog, prog.root, input, env, mut ctx, mut out)?
     (out, ctx.stderr, ctx.truncated)
+}
+
+pub fn eval_filter_with_caps(
+    prog: Program,
+    input: Value,
+    initial_vars: Map<str, Value>,
+    unlimited: bool,
+) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
+    eval_filter_with_caps_now(prog, input, initial_vars, unlimited, 0.0, false)?
 }
 
 pub fn eval_filter(prog: Program, input: Value, initial_vars: Map<str, Value>) -> (Vec<Value>, Vec<str>, bool) fails { JqErr } {
@@ -2469,8 +2486,14 @@ fn eval_builtin(
         "infinite/0" => push_out(mut ctx, mut out, .Num(std.f64.INFINITY)),
         "nan/0" => push_out(mut ctx, mut out, .Num(std.f64.NAN)),
 
-        // Date / Time (note: `now/0` needs Clock — see PORT_GAPS.md for pure eval fallback)
-        "now/0" => fail err_runtime("now/0 requires Clock capability (see PORT_GAPS.md)"),
+        // Date / Time (`now/0` uses the CLI-injected wall clock; pure VM eval has none)
+        "now/0" => {
+            if ctx.has_now {
+                push_out(mut ctx, mut out, .Num(ctx.now_secs))
+            } else {
+                fail err_runtime("now/0 requires Clock capability (see PORT_GAPS.md)")
+            }
+        },
         "fromdate/0" | "fromdateiso8601/0" => {
             let .Str(s) = input else { fail err_runtime("fromdateiso8601 requires a string") }
             push_out(mut ctx, mut out, .Num(jq_fromdate_iso(s)?))
