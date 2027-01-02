@@ -562,7 +562,7 @@ export const PlaygroundView: React.FC<Props> = ({
                 Output
               </h2>
               <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                {result.outputs.length} {result.outputs.length === 1 ? 'value' : 'values'}
+                {(result.outputCount ?? result.outputs.length)} {(result.outputCount ?? result.outputs.length) === 1 ? 'value' : 'values'}
                 {' · '}
                 {result.durationMs < 1 ? '<1' : Math.round(result.durationMs)} ms
                 {options.exitStatus ? ` · exit ${result.exitCode}` : ''}

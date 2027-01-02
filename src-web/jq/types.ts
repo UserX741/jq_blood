@@ -28,6 +28,7 @@ export interface JqOptions {
   tabIndent: boolean;
   indent: number;
   stream: boolean;
+  unlimited?: boolean;
   args: Record<string, string>;
   argJson: Record<string, JqValue>;
 }
@@ -52,6 +53,7 @@ export const DEFAULT_JQ_OPTIONS: JqOptions = {
 
 export interface JqRunResult {
   outputs: JqValue[];
+  outputCount?: number;
   formatted: string;
   stderr: string[];
   error: string | null;

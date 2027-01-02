@@ -9,8 +9,11 @@
 > against; it is not the codebase being edited here.
 
 `jq_blood/` is a strict 1:1 port of the `src-web/jq` TypeScript engine to
-[Blood](https://blood-lang.org) 0.0.30. `src-web/` (the React/Vite web app)
-is **frozen**: do not modify it. All port work happens in `jq_blood/*.blood`.
+[Blood](https://blood-lang.org) 0.0.30. A Rust implementation of the same
+engine lives in `crates/jq_wasm/` (compiled to WebAssembly; streaming fast
+paths in `stream.rs`), bridged from TypeScript by
+`src-web/jq/wasmBridge.ts`. Keep TS / Blood / WASM behaviour in parity;
+`jq_blood/*.blood` stays untouched by WASM/docs-only work.
 
 ---
 
@@ -21,6 +24,8 @@ is **frozen**: do not modify it. All port work happens in `jq_blood/*.blood`.
 | Blood | `0.0.30` (`#b47e811c, store vintage #0a10e4f8`) | check / test / lint / build |
 | Clang + `lld` | Clang 16+ | native binary (`blood build`) only |
 | `jq` | `1.7.1` | benchmark/parity comparison only (optional locally; CI installs it) |
+| Rust + `wasm-pack` | stable, target `wasm32-unknown-unknown` | WASM tests/build (`cargo test`, `npm run build:wasm`) |
+| Node.js + `npm` | current LTS | TS lint/build and the TS-vs-WASM benchmark harness |
 
 Install Blood:
 
@@ -46,6 +51,11 @@ env -C jq_blood blood check                 # ok: check
 env -C jq_blood blood test --engine vm      # 24/24 passed, 0 failed, 0 refused
 env -C jq_blood blood lint                  # exit 0 (advice only, no warnings)
 env -C jq_blood blood build --release -o target/jq_blood   # native binary (Clang 16+ + lld)
+
+cargo test --manifest-path crates/jq_wasm/Cargo.toml            # 7/7 passed
+npm install && npm run build:wasm                               # WASM pkg (retry CARGO_BUILD_JOBS=1 on transient rustc SIGSEGV)
+npm run lint && npm run build                                   # TS 7.1 typecheck + Vite build
+BENCH_RECORDS=50000 BENCH_RUNS=7 npx tsx scripts/benchmark.mjs  # TS vs WASM harness (README has the 100 MiB run)
 ```
 
 CI (`.github/workflows/blood-build.yml`, `ubuntu-24.04`) runs exactly these
@@ -83,8 +93,10 @@ $B --unlimited -c '.' truncarr.json                                # truncated a
 
 | Path | What it is | Your rules |
 | --- | --- | --- |
-| `jq_blood/` | The Blood port (all editable code) | Edit `*.blood` here; keep `src-web/` parity |
-| `src-web/` | React + Vite + TypeScript jq Playground (web app) | **Frozen — never edit.** Baseline the port was made from |
+| `jq_blood/` | The Blood port | Edit `*.blood` here only for Blood work; keep out of WASM/docs commits |
+| `src-web/` | React + Vite + TypeScript jq Playground; TS engine baseline in `src-web/jq/` (`runner.ts`, `types.ts`) + WASM bridge | Keep TS/Blood/WASM parity. Bridge (`wasmBridge.ts`): `run_jq_wasm_formatted`, `handle.free()` in `finally`, TS fallback |
+| `crates/jq_wasm/` | Rust/WASM engine (`lib.rs` exports; `stream.rs` fast paths) | `cargo test` 7/7; `npm run build:wasm` (`CARGO_BUILD_JOBS=1` fallback). Never commit `pkg/`/`target/` |
+| `scripts/benchmark.mjs` | TS-vs-WASM benchmark harness | Warmup + timed runs, SHA-256 check; fixtures only under `/tmp`, delete after |
 | `.github/workflows/blood-build.yml` | CI: check/test/lint/build/benchmark/smoke | Keep benchmark SHA assertions intact |
 | `docs/`, `public/`, `vendor/`, `build/` | Upstream/web project assets | Leave as-is unless your change is about them |
 | (repo root files) | `README.md`, `jq_blood/PORT_GAPS.md`, this file, `package.json`, `vite.config.ts`, `index.html`, `COPYING`, `Dockerfile`, `metadata.json`, `tsconfig.json` | Docs stay consistent with verified numbers |
@@ -124,6 +136,12 @@ $B --unlimited -c '.' truncarr.json                                # truncated a
   `jq-1.7.1` `2319424` B; **4.1×–6.4× faster**, **5.2×–8.2× lower** peak
   RSS on the benchmarked filters; VM tests **24/24**; native edge sweep
   **17/17**; `blood lint` exit `0`, zero warnings.
+- **TS vs Rust/WASM (100 MiB):** fixture 104,857,671 B / 1,479,004 records
+  (generated in `/tmp`, deleted after via `EXIT` trap); TS vs WASM ratios
+  **5.16×** (`.`) / **3.97×** (`.[] | .id`) / **3.77×**
+  (`map(select(...))`), all 30 runs SHA-256 identical — full table in
+  README. Rust tests **7/7**; `npm run build:wasm`, `npm run lint`,
+  `npm run build` pass.
 - **Feature gaps are documented, not hidden:** `import`/`include`,
   `decNumber`, advanced Oniguruma regex, real `env/0`, UTC-only
   `localtime`, plain `-C` output — see `jq_blood/PORT_GAPS.md` before
@@ -142,7 +160,7 @@ $B --unlimited -c '.' truncarr.json                                # truncated a
 
 ## License
 
-Repo-originated code (`jq_blood/`, `src-web/`, docs/CI) is licensed
+Repo-originated code (`jq_blood/`, `crates/jq_wasm/`, `src-web/`, docs/CI) is licensed
 **GPL-3.0-only** — see [`LICENSE`](LICENSE). Upstream-derived material
 keeps its terms in [`COPYING`](COPYING) (upstream `jq` MIT / docs CC BY 3.0 /
 `decNumber` ICU), and `vendor/oniguruma` keeps its own submodule terms.
@@ -159,18 +177,24 @@ Do not add files under other license terms without updating `LICENSE`.
   messages, remote URLs, or `.git/config`; no `.env*` files. Push with
   one-shot env/askpass auth only.
 - **No build output in git:** `jq_blood/target/jq_blood` is built by CI and
-  released separately — it is gitignored and must not be re-added.
-- **`src-web/` is untouched:** `git diff --stat origin/master -- src-web/`
-  must stay empty for port work.
+  released separately — it is gitignored and must not be re-added. Same
+  for `crates/jq_wasm/pkg/`, `crates/jq_wasm/target/`, `node_modules/`,
+  and `dist/`.
+- **`jq_blood/*.blood` untouched by WASM/docs work:** stage Blood files
+  only in dedicated Blood commits; WASM/docs commits must not include
+  `*.blood` changes.
 - **Git identity is pinned repo-locally** (`git config --local user.name /
   user.email`); never overwrite global git config for this repo, and keep
   `origin` token-free (`https://github.com/UserX741/blood-jq`).
 
 ## Pull-request checklist
 
-- [ ] `blood check`, `blood test --engine vm` (24/24), `blood lint` (exit 0)
+- [ ] `blood check`, `blood test --engine vm` (24/24), `blood lint` (exit 0);
+      `cargo test --manifest-path crates/jq_wasm/Cargo.toml` (7/7);
+      `npm run lint` + `npm run build` + `npm run build:wasm`
 - [ ] Native edge checks pass (or “native unavailable” stated with reason)
 - [ ] Benchmark SHA-256 still identical to `jq-1.7.1` on all 3 filters
-- [ ] `src-web/` untouched; no secrets/tooling clutter staged
+- [ ] No `jq_blood/*.blood`, secrets, or build output (`node_modules/`,
+      `dist/`, `*/target/`, `crates/jq_wasm/pkg/`) staged
 - [ ] `PORT_GAPS.md` + README numbers updated if behaviour changed
 - [ ] Commit message summarises behaviour, safety, and verification impact

@@ -83,19 +83,29 @@ function truthy(v: JqValue): boolean {
 }
 
 function cloneValue(v: JqValue): JqValue {
-  if (Array.isArray(v)) return v.map(cloneValue);
-  if (isObj(v)) {
-    const out: { [key: string]: JqValue } = {};
-    for (const k of Object.keys(v)) out[k] = cloneValue(v[k] as JqValue);
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    const out = new Array<JqValue>(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = cloneValue(v[i] as JqValue);
     return out;
   }
-  return v;
+  const out: { [key: string]: JqValue } = {};
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i] as string;
+    out[k] = cloneValue(v[k] as JqValue);
+  }
+  return out;
 }
 
 function valuesEqual(a: JqValue, b: JqValue): boolean {
   if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((x, i) => valuesEqual(x, b[i] as JqValue));
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqual(a[i] as JqValue, b[i] as JqValue)) return false;
+    }
+    return true;
   }
   if (isObj(a) && isObj(b)) {
     const ka = Object.keys(a);
@@ -168,30 +178,56 @@ function formatNumber(n: number): string {
   return String(n);
 }
 
+function codepointLength(s: string, end = s.length): number {
+  let count = 0;
+  for (let i = 0; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < end) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
 function escapeStringContent(s: string, asciiOnly: boolean): string {
   let out = '';
-  for (const ch of s) {
-    const cp = ch.codePointAt(0) as number;
-    if (ch === '"') out += '\\"';
-    else if (ch === '\\') out += '\\\\';
-    else if (ch === '\n') out += '\\n';
-    else if (ch === '\r') out += '\\r';
-    else if (ch === '\t') out += '\\t';
-    else if (ch === '\b') out += '\\b';
-    else if (ch === '\f') out += '\\f';
-    else if (cp < 0x20) out += `\\u${cp.toString(16).padStart(4, '0')}`;
-    else if (asciiOnly && cp > 0x7e) {
-      if (cp <= 0xffff) {
-        out += `\\u${cp.toString(16).padStart(4, '0')}`;
+  let last = 0;
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    let esc: string | null = null;
+    let step = 1;
+    if (c === 34) esc = '\\"';
+    else if (c === 92) esc = '\\\\';
+    else if (c === 10) esc = '\\n';
+    else if (c === 13) esc = '\\r';
+    else if (c === 9) esc = '\\t';
+    else if (c === 8) esc = '\\b';
+    else if (c === 12) esc = '\\f';
+    else if (c < 0x20) esc = `\\u${c.toString(16).padStart(4, '0')}`;
+    else if (asciiOnly && c > 0x7e) {
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          esc = `\\u${c.toString(16).padStart(4, '0')}\\u${lo.toString(16).padStart(4, '0')}`;
+          step = 2;
+        } else {
+          esc = `\\u${c.toString(16).padStart(4, '0')}`;
+        }
       } else {
-        const adj = cp - 0x10000;
-        const hi = 0xd800 + (adj >> 10);
-        const lo = 0xdc00 + (adj & 0x3ff);
-        out += `\\u${hi.toString(16).padStart(4, '0')}\\u${lo.toString(16).padStart(4, '0')}`;
+        esc = `\\u${c.toString(16).padStart(4, '0')}`;
       }
-    } else out += ch;
+    }
+    if (esc !== null) {
+      if (i > last) out += s.slice(last, i);
+      out += esc;
+      if (step === 2) i++;
+      last = i + 1;
+    }
   }
-  return out;
+  return last === 0 ? s : out + s.slice(last);
 }
 
 function formatCompact(v: JqValue, sortKeys: boolean, asciiOnly: boolean): string {
@@ -1680,24 +1716,30 @@ function getIndexValue(base: JqValue, idx: JqValue): JqValue {
   throw errRuntime(`Invalid index of type ${jqType(idx)}`);
 }
 
+function jqSplitStr(s: string, sep: string): string[] {
+  if (s === '') return [];
+  if (sep === '') return Array.from(s);
+  return s.split(sep);
+}
+
 function sliceValue(base: JqValue, start: JqValue, end: JqValue): JqValue {
   if (base === null) return null;
-  const toIdx = (v: JqValue, dflt: number, len: number): number => {
+  const toIdx = (v: JqValue, dflt: number, len: number, roundFn: (n: number) => number): number => {
     if (v === null) return dflt;
     if (typeof v !== 'number') throw errRuntime('Slice indices must be numbers');
-    let i = Math.trunc(v);
+    let i = roundFn(v);
     if (i < 0) i = len + i;
     return Math.max(0, Math.min(len, i));
   };
   if (Array.isArray(base)) {
-    const s = toIdx(start, 0, base.length);
-    const e = toIdx(end, base.length, base.length);
+    const s = toIdx(start, 0, base.length, Math.floor);
+    const e = toIdx(end, base.length, base.length, Math.ceil);
     return e <= s ? [] : base.slice(s, e).map(cloneValue);
   }
   if (typeof base === 'string') {
     const chars = Array.from(base);
-    const s = toIdx(start, 0, chars.length);
-    const e = toIdx(end, chars.length, chars.length);
+    const s = toIdx(start, 0, chars.length, Math.floor);
+    const e = toIdx(end, chars.length, chars.length, Math.ceil);
     return e <= s ? '' : chars.slice(s, e).join('');
   }
   throw errRuntime(`Cannot index ${jqType(base)} with slice`);
@@ -1749,7 +1791,7 @@ function jqDiv(a: JqValue, b: JqValue): JqValue {
     return a / b;
   }
   if (typeof a === 'string' && typeof b === 'string') {
-    return b === '' ? Array.from(a) : a.split(b);
+    return jqSplitStr(a, b);
   }
   throw errRuntime(`${jqType(a)} (${formatCompact(a, false, false)}) and ${jqType(b)} (${formatCompact(b, false, false)}) cannot be divided`);
 }
@@ -1762,7 +1804,7 @@ function jqMod(a: JqValue, b: JqValue): JqValue {
   }
   if (typeof a === 'string' && Array.isArray(b)) {
     let result = a;
-    for (const item of b) result = result.replace('%s', toDisplayString(item));
+    for (const item of b) result = result.replace('%s', () => toDisplayString(item));
     return result;
   }
   throw errRuntime(`${jqType(a)} and ${jqType(b)} cannot be divided (remainder)`);
@@ -1885,10 +1927,11 @@ function evalNodeInner(prog: Program, nodeId: number, input: JqValue, env: Env, 
     }
     case 'slice': {
       const runSlice = (): void => {
-        for (const base of evalCollect(prog, node.expr, input, env, ctx)) {
-          const starts = node.start !== null ? evalCollect(prog, node.start, base, env, ctx) : [null];
+        const targets = evalCollect(prog, node.expr, input, env, ctx);
+        const starts = node.start !== null ? evalCollect(prog, node.start, input, env, ctx) : [null];
+        const ends = node.end !== null ? evalCollect(prog, node.end, input, env, ctx) : [null];
+        for (const base of targets) {
           for (const s of starts) {
-            const ends = node.end !== null ? evalCollect(prog, node.end, base, env, ctx) : [null];
             for (const e of ends) pushOut(ctx, out, sliceValue(base, s, e));
           }
         }
@@ -2355,13 +2398,15 @@ interface RegexSpec {
 
 function buildRegex(pattern: string, flags: string): RegexSpec {
   let pat = pattern;
-  let jsFlags = 'd';
+  const flagSet = new Set<string>(['d']);
   let global = false;
   for (const f of flags) {
     if (f === 'g') global = true;
-    else if (f === 'i' || f === 'm' || f === 's') jsFlags += f;
-    else if (f === 'p') jsFlags += 'ms';
-    else if (f === 'x') {
+    else if (f === 'i' || f === 'm' || f === 's') flagSet.add(f);
+    else if (f === 'p') {
+      flagSet.add('m');
+      flagSet.add('s');
+    } else if (f === 'x') {
       // crude extended mode: strip unescaped whitespace and #-comments
       let out = '';
       let inClass = false;
@@ -2374,7 +2419,7 @@ function buildRegex(pattern: string, flags: string): RegexSpec {
         }
         if (c === '[') inClass = true;
         if (c === ']') inClass = false;
-        if (!inClass && (c === ' ' || c === '\t' || c === '\n')) continue;
+        if (!inClass && (c === ' ' || c === '\t' || c === '\n' || c === '\r')) continue;
         if (!inClass && c === '#') {
           while (i < pat.length && pat[i] !== '\n') i++;
           continue;
@@ -2385,15 +2430,16 @@ function buildRegex(pattern: string, flags: string): RegexSpec {
     }
     // 'l' and 'n' are accepted no-ops (Blood `regex` parity).
   }
+  if (global) flagSet.add('g');
   try {
-    return { re: new RegExp(pat, jsFlags + (global ? 'g' : '')), global };
+    return { re: new RegExp(pat, Array.from(flagSet).join('')), global };
   } catch (e) {
     throw errRuntime(`Invalid regex: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
 function cpOffset(s: string, utf16Index: number): number {
-  return Array.from(s.slice(0, utf16Index)).length;
+  return codepointLength(s, utf16Index);
 }
 
 interface MatchInfo {
@@ -2462,7 +2508,7 @@ function matchObject(input: string, m: MatchInfo): JqValue {
   });
   return {
     offset: cpOffset(input, m.index),
-    length: Array.from(m.text).length,
+    length: codepointLength(m.text),
     string: m.text,
     captures,
   };
@@ -2752,7 +2798,7 @@ function evalBuiltin(
     case 'length/0': {
       if (input === null) pushOut(ctx, out, 0);
       else if (typeof input === 'number') pushOut(ctx, out, Math.abs(input));
-      else if (typeof input === 'string') pushOut(ctx, out, Array.from(input).length);
+      else if (typeof input === 'string') pushOut(ctx, out, codepointLength(input));
       else if (Array.isArray(input)) pushOut(ctx, out, input.length);
       else if (isObj(input)) pushOut(ctx, out, Object.keys(input).length);
       else throw errRuntime(`${jqType(input)} has no length`);
@@ -3068,8 +3114,9 @@ function evalBuiltin(
       return;
     }
     case 'split/1': {
-      const spec = buildRegex(regexArg(args, 0, input, env, ctx, prog), '');
-      pushOut(ctx, out, s0().split(spec.re));
+      const sep = argSingle(prog, args, 0, input, env, ctx);
+      if (typeof sep !== 'string') throw errRuntime('split input and separator must be strings');
+      pushOut(ctx, out, jqSplitStr(s0(), sep));
       return;
     }
     case 'split/2': {
@@ -3841,7 +3888,7 @@ export function runJq(filter: string, rawInput: string, opts: JqOptions): JqRunR
 
   if (parseErr !== null) return empty(4, parseErr);
 
-  const unlimited = false;
+  const unlimited = Boolean(opts.unlimited);
   const ctx = makeCtx(unlimited);
   const vars = new Map<string, JqValue>();
   for (const [k, v] of Object.entries(opts.args)) vars.set(k, v);

@@ -1,0 +1,25 @@
+[package]
+name = "jq_wasm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "High-performance Rust/WASM jq engine matching src-web/jq and jq_blood semantics"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+regex = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

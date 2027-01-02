@@ -33,6 +33,7 @@ footprint than upstream `jq-1.7.1` on every benchmarked filter.
 - [How it works](#how-it-works)
 - [Quickstart](#quickstart)
 - [Benchmark (Native `jq_blood` vs `jq-1.7.1`, 100k-record fixture)](#benchmark-native-jq_blood-vs-jq-171-100k-record-fixture)
+- [TypeScript vs Rust/WASM benchmark (100 MiB)](#typescript-vs-rustwasm-benchmark-100-mib)
 - [Verification status](#verification-status)
 - [Known gaps (the honest list)](#known-gaps-the-honest-list)
 - [FAQ](#faq)
@@ -139,7 +140,9 @@ flowchart LR
 ```
 
 - `src-web/`: the existing React + Vite + TypeScript jq Playground web app
-  (port `3000`) — **untouched** by the Blood port.
+  (port `3000`). `src-web/jq/` holds the TypeScript engine baseline
+  (`runner.ts` / `types.ts`) plus the optional Rust/WASM bridge
+  (`wasmBridge.ts`, see below).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): contributor setup, verification
   commands, the full file map, and parity/hygiene rules.
 - `jq_blood/`: a strict 1:1 port of the `src-web/jq` TypeScript engine
@@ -156,6 +159,24 @@ flowchart LR
 | `jq_tests.blood` | parity test suite (24 VM tests) |
 
 Dependency: `regex 0.1.0` (`package.blood`).
+
+- `crates/jq_wasm/`: a Rust implementation of the same engine, compiled
+  to WebAssembly with `wasm-pack` (`--target web`). `src/lib.rs` exposes
+  `run_jq_wasm_formatted` (zero-double-serialization formatted fast
+  path), `run_jq_wasm`, and `parse_json_stream_wasm`;
+  `lexer.rs` / `parser.rs` / `value.rs` / `eval.rs` / `types.rs` mirror
+  the TS engine structure, and `stream.rs` adds streaming fast paths
+  (`.`, `.[] | <rhs>`, `map(select(...))`) that fall back to standard
+  evaluation safely. Tests: `cargo test --manifest-path
+  crates/jq_wasm/Cargo.toml` (**7/7**). Build: `npm run build:wasm` —
+  if `rustc` segfaults transiently during the release build, retry with
+  `CARGO_BUILD_JOBS=1 npm run build:wasm`.
+- `src-web/jq/wasmBridge.ts`: lazy TypeScript bridge to the WASM pkg. It
+  loads `crates/jq_wasm/pkg/` on demand, calls `run_jq_wasm_formatted`,
+  reads the handle fields, and frees the handle in a `try`/`finally`
+  (`handle.free()`); when WASM is unavailable it falls back to the
+  TypeScript runner. `scripts/benchmark.mjs` is the TS-vs-WASM harness
+  (`BENCH_RECORDS` / `BENCH_RUNS`, run via `npx tsx scripts/benchmark.mjs`).
 
 ---
 
@@ -179,6 +200,12 @@ for f in '.' '.[] | .id' 'map(select(.active and .score > 50))'; do
   time jq -c "$f" bench.json > /dev/null
   time ./jq_blood/target/jq_blood --unlimited -c "$f" bench.json > /dev/null
 done
+
+# Rust/WASM engine (browser fast path; see 100 MiB benchmark below)
+npm install
+cargo test --manifest-path crates/jq_wasm/Cargo.toml   # 7/7
+npm run build:wasm   # retry with CARGO_BUILD_JOBS=1 on transient rustc SIGSEGV
+npm run lint && npm run build
 ```
 
 Common flags: `-c` compact · `-n` null input · `-R` raw input · `-s` slurp ·
@@ -220,6 +247,35 @@ in [`jq_blood/PORT_GAPS.md`](jq_blood/PORT_GAPS.md).
 
 ---
 
+## TypeScript vs Rust/WASM benchmark (100 MiB)
+
+Fixture: `/tmp/bench-100mb.json` — **104,857,671 bytes (100.00 MiB),
+1,479,004 records**, single compact JSON array of
+`{"id":int,"active":bool,"score":int,"name":"user_<id>","group":int}`
+(generated outside the repo; deleted after the run via an `EXIT` trap).
+Method: 1 warmup + 5 timed runs per engine/filter, `unlimited: true` on
+both engines, engine-only timing, `MB/s = input MiB / median s`, peak
+RSS = `VmHWM` (max of runs). All 30 timed runs are **SHA-256 identical**
+across engines. The WASM streaming fast paths (`stream.rs`, via
+`run_jq_wasm_formatted`) avoid full-DOM materialization on these three
+filters, which is where the RSS and speed win comes from; the TS runner
+still parses the whole input into a DOM.
+
+| Filter | Engine | Median ms | MB/s | Peak RSS (MiB) | Ratio (TS/WASM) | SHA-256 match |
+| --- | --- | ---: | ---: | ---: | ---: | :-: |
+| `.` | TS (`src-web/jq/runner.ts`) | 5937.43 | 16.84 | 1151.9 | 5.16× | YES |
+| `.` | WASM (`crates/jq_wasm`) | 1149.86 | 86.97 | 578.0 | 5.16× | YES |
+| `.[] \| .id` | TS | 5713.56 | 17.50 | 933.0 | 3.97× | YES |
+| `.[] \| .id` | WASM | 1438.28 | 69.53 | 312.7 | 3.97× | YES |
+| `map(select(.active and .score > 50))` | TS | 6883.87 | 14.53 | 588.1 | 3.77× | YES |
+| `map(select(.active and .score > 50))` | WASM | 1828.35 | 54.69 | 353.2 | 3.77× | YES |
+
+Reproduce with the harness in `scripts/benchmark.mjs` (generate the
+fixture under `/tmp`, run warmup + timed runs, delete the fixture and
+any temp outputs when done — e.g. under a shell `EXIT` trap).
+
+---
+
 ## Verification status
 
 | Check | Result |
@@ -231,6 +287,10 @@ in [`jq_blood/PORT_GAPS.md`](jq_blood/PORT_GAPS.md).
 | Native edge sweep | ✅ **17/17** (empty input, deep nesting, invalid JSON, caps/`--unlimited`, multi-file, `now`/`--help`/`--version`, late-error atomicity) |
 | `blood build --release` | ✅ verified locally (temporary Clang `21.1.8` + `lld` under `/tmp`, cleaned up) and in CI (`.github/workflows/blood-build.yml`, `ubuntu-24.04`) |
 | CLI parity sweep vs `jq-1.7.1` | 26/32 exact stdout+exit; 6 differences are documented baseline items below |
+| Rust/WASM tests | ✅ `cargo test --manifest-path crates/jq_wasm/Cargo.toml` — **7/7** passed (incl. `fast_paths_match_standard_eval`, `streaming_fast_paths_match_dom_and_fallback_safely`) |
+| WASM build | ✅ `npm run build:wasm` (`CARGO_BUILD_JOBS=1` fallback for transient `rustc` SIGSEGV) |
+| TS lint / build | ✅ `npm run lint` (TypeScript 7.1, `tsc --noEmit`), `npm run build` (Vite) |
+| TS vs Rust/WASM 100 MiB bench | ✅ **5.16× / 3.97× / 3.77×** faster (WASM), all SHA-256 identical — see [above](#typescript-vs-rustwasm-benchmark-100-mib) |
 
 ---
 

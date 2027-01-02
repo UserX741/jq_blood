@@ -22,6 +22,7 @@
 | Benchmark result | **4.1×–6.4× faster**, **5.2×–8.2× lower** peak RSS; **SHA-256 identical** on `.`, `.[] \| .id`, `map(select(.active and .score > 50))` (full table in `../README.md`) |
 | CLI parity sweep | 26/32 exact stdout+exit vs `jq-1.7.1`; 6 differences = the baseline items in §2 |
 | Native edge sweep | **17/17** (empty input, deep nesting, invalid JSON, caps/`--unlimited`, multi-file, `now`/`--help`/`--version`, late-error atomicity) |
+| Rust/WASM (reference, §6) | `cargo test` **7/7**; `npm run build:wasm` + TS lint/build pass; TS-vs-WASM 100 MiB ratios **5.16× / 3.97× / 3.77×**, SHA-256 identical (full table in `../README.md`) |
 
 ## 1. Upstream features not implemented
 
@@ -106,3 +107,27 @@ chunked-stdin == chunked-file output; asserts multi-file `\n` separation,
 truncation exit `5`, `--help`/`--version`/`-n now` smoke, and the
 no-partial-array-output regressions (late `map(select(...))` error and
 truncated identity array both emit 0 stdout bytes).
+
+## 6. TypeScript vs Rust/WASM streaming benchmark (100 MiB, reference only)
+
+This section does **not** change the `jq_blood` gaps in §§1–4; it records
+the separate TS-vs-WASM measurement so the two are never conflated.
+
+- Fixture: `/tmp/bench-100mb.json` — **104,857,671 B (100.00 MiB),
+  1,479,004 records**, generated outside the repo and **deleted after
+  the run via an `EXIT` trap** (fixture/outputs are never committed).
+- Method: 1 warmup + 5 timed runs per engine/filter, `unlimited: true`,
+  engine-only timing, `MB/s = input MiB / median s`, peak RSS = `VmHWM`.
+- Result (all 30 runs SHA-256 identical): `.` TS 5937.43 ms (16.84 MB/s,
+  1151.9 MiB) vs WASM 1149.86 ms (86.97 MB/s, 578.0 MiB) — **5.16×**;
+  `.[] | .id` TS 5713.56 ms (17.50 MB/s, 933.0 MiB) vs WASM 1438.28 ms
+  (69.53 MB/s, 312.7 MiB) — **3.97×**; `map(select(.active and .score >
+  50))` TS 6883.87 ms (14.53 MB/s, 588.1 MiB) vs WASM 1828.35 ms
+  (54.69 MB/s, 353.2 MiB) — **3.77×**. Full table in `../README.md`.
+- WASM side: `crates/jq_wasm/src/lib.rs` (`run_jq_wasm_formatted`) with
+  `stream.rs` fast paths and safe fallback to standard evaluation
+  (pinned by `streaming_fast_paths_match_dom_and_fallback_safely`);
+  `cargo test` **7/7**, `npm run build:wasm` passes (`CARGO_BUILD_JOBS=1`
+  fallback for transient `rustc` SIGSEGV). TS bridge hygiene:
+  `src-web/jq/wasmBridge.ts` frees the WASM handle in `try`/`finally`.
+- No `jq_blood/*.blood` change is implied or required by this benchmark.
